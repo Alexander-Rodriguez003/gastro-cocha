@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { connection } from "next/server";
 import { getAllProvincias } from "@/lib/data";
 import { ProvinciaGrid } from "@/components/ProvinciaGrid";
 import { MapPin } from "lucide-react";
@@ -9,6 +10,7 @@ export const metadata: Metadata = {
 };
 
 export default async function ProvinciasPage() {
+  await connection();
   const provincias = await getAllProvincias();
 
   return (
