@@ -7,6 +7,7 @@ interface ResenaRow {
   id: number;
   targetType: "plato" | "lugar";
   targetName: string;
+  especialidadNombre?: string | null;
   targetSlug: string;
   rating: number;
   titulo: string;
@@ -60,6 +61,7 @@ export default function AdminResenasPage() {
       if (!term) return true;
       return (
         r.targetName.toLowerCase().includes(term) ||
+        (r.especialidadNombre && r.especialidadNombre.toLowerCase().includes(term)) ||
         r.comentario.toLowerCase().includes(term) ||
         r.titulo.toLowerCase().includes(term) ||
         r.usuario.toLowerCase().includes(term)
@@ -155,6 +157,11 @@ export default function AdminResenasPage() {
                         </Link>
                       ) : (
                         <strong style={{ fontFamily: "var(--font-serif)", fontSize: "1.02rem" }}>{r.targetName}</strong>
+                      )}
+                      {r.especialidadNombre && (
+                        <span className="badge badge-primary" style={{ fontSize: "0.7rem" }}>
+                          Especialidad: {r.especialidadNombre}
+                        </span>
                       )}
                       <span className="stars" style={{ fontSize: "0.85rem", marginLeft: "0.25rem" }}>
                         {"★".repeat(r.rating)}{"☆".repeat(5 - r.rating)}

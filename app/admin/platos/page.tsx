@@ -3,12 +3,16 @@ import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import { ChevronLeft, Search, Plus, Edit, Trash2, Eye, EyeOff, X } from "lucide-react";
 import { PROVINCIAS } from "@/lib/seed-data";
+import { ImageUpload } from "@/components/ImageUpload";
 
 interface PlatoRow {
   id: number;
   nombre: string;
   slug: string;
   provincia_slug: string;
+  descripcion: string;
+  historia: string | null;
+  ingredientes: string | null;
   precio_referencial: number | null;
   destacado: boolean;
   activo: boolean;
@@ -23,7 +27,7 @@ export default function AdminPlatosPage() {
   const [editingPlato, setEditingPlato] = useState<PlatoRow | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [uploading, setUploading] = useState(false);
+  const [modalError, setModalError] = useState("");
 
   const loadPlatos = useCallback(async () => {
     try {
@@ -96,16 +100,21 @@ export default function AdminPlatosPage() {
 
   const handleEditClick = (plato: PlatoRow) => {
     setIsNew(false);
+    setModalError("");
     setEditingPlato({ ...plato });
   };
 
   const handleCreatePlato = () => {
     setIsNew(true);
+    setModalError("");
     setEditingPlato({
       id: 0,
       nombre: "",
       slug: "",
       provincia_slug: "cercado",
+      descripcion: "",
+      historia: "",
+      ingredientes: "",
       precio_referencial: 0,
       destacado: false,
       activo: true,
@@ -116,12 +125,16 @@ export default function AdminPlatosPage() {
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingPlato) return;
+    setModalError("");
     setSaving(true);
     try {
       const payload: Record<string, unknown> = {
         action: isNew ? "create" : "update",
         nombre: editingPlato.nombre,
         provincia_slug: editingPlato.provincia_slug,
+        descripcion: editingPlato.descripcion,
+        historia: editingPlato.historia || null,
+        ingredientes: editingPlato.ingredientes || null,
         precio_referencial: editingPlato.precio_referencial,
         destacado: editingPlato.destacado,
         activo: editingPlato.activo,
@@ -140,31 +153,9 @@ export default function AdminPlatosPage() {
       setEditingPlato(null);
       await loadPlatos();
     } catch (e: any) {
-      alert(e.message || "Error al guardar el plato.");
+      setModalError(e.message || "Error al guardar el plato.");
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setUploading(true);
-    try {
-      const formData = new FormData();
-      formData.append("file", file);
-      const res = await fetch("/api/upload", { method: "POST", body: formData });
-      const data = await res.json();
-      if (res.ok && data.url) {
-        setEditingPlato((prev) => (prev ? { ...prev, imagen_url: data.url } : prev));
-      } else {
-        alert("Error al subir la imagen: " + (data.error || "desconocido"));
-      }
-    } catch {
-      alert("Error de conexión al subir la imagen.");
-    } finally {
-      setUploading(false);
-      e.target.value = "";
     }
   };
 
@@ -262,7 +253,7 @@ export default function AdminPlatosPage() {
         }}>
           <div style={{
             background: "var(--color-bg-card)", borderRadius: 16, border: "1px solid var(--color-border)",
-            width: "100%", maxWidth: 500, boxShadow: "0 20px 25px -5px rgba(0,0,0,0.1), 0 10px 10px -5px rgba(0,0,0,0.04)",
+            width: "100%", maxWidth: 600, boxShadow: "0 20px 25px -5px rgba(0,0,0,0.1), 0 10px 10px -5px rgba(0,0,0,0.04)",
             overflow: "hidden", display: "flex", flexDirection: "column"
           }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1.25rem 1.5rem", borderBottom: "1px solid var(--color-border)", background: "color-mix(in srgb, var(--color-primary) 4%, transparent)" }}>
@@ -274,66 +265,46 @@ export default function AdminPlatosPage() {
               </button>
             </div>
 
-            <form onSubmit={handleSaveEdit} style={{ padding: "1.5rem", display: "flex", flexDirection: "column", gap: "0.85rem", overflowY: "auto", maxHeight: "80vh" }}>
-              <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, marginBottom: "0.5rem" }}>
-                <div style={{
-                  width: 90, height: 90, borderRadius: 12, overflow: "hidden",
-                  background: "var(--color-border)", display: "flex", alignItems: "center", justifyContent: "center",
-                  border: "2px dashed rgba(217, 119, 6, 0.3)"
-                }}>
-                  {editingPlato.imagen_url ? (
-                    <img src={editingPlato.imagen_url} alt="Vista previa" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
-                  ) : (
-                    <span style={{ fontSize: "2rem" }}>🍽️</span>
-                  )}
-                </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 4, width: "100%" }}>
-                  <label style={{ fontSize: "0.75rem", fontWeight: 700, color: "var(--color-primary-dark)", textAlign: "center" }}>
-                    {uploading ? "Subiendo imagen..." : "Subir foto desde tu dispositivo"}
-                  </label>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    onChange={handleImageUpload}
-                    disabled={uploading}
-                    style={{ fontSize: "0.75rem", alignSelf: "center", cursor: "pointer" }}
-                  />
-                  <span style={{ fontSize: "0.7rem", color: "var(--color-text-muted)", textAlign: "center" }}>o pega un enlace de internet abajo:</span>
+            <form onSubmit={handleSaveEdit} style={{ padding: "1.5rem", display: "flex", flexDirection: "column", gap: "0.95rem", overflowY: "auto", maxHeight: "82vh" }}>
+              <ImageUpload
+                label="Fotografía del plato"
+                currentUrl={editingPlato.imagen_url || ""}
+                onUrlChange={(url) =>
+                  setEditingPlato((prev) => (prev ? { ...prev, imagen_url: url || null } : prev))
+                }
+                placeholder="https://ejemplo.com/foto-plato.jpg"
+                compact
+              />
+
+              <div className="responsive-2col" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Nombre del Plato *</label>
                   <input
                     type="text"
-                    placeholder="https://ejemplo.com/foto-plato.jpg"
-                    value={editingPlato.imagen_url || ""}
-                    onChange={(e) => setEditingPlato({ ...editingPlato, imagen_url: e.target.value })}
-                    style={{ padding: "0.45rem 0.65rem", borderRadius: 8, border: "1px solid var(--color-border)", outline: "none", fontSize: "0.8rem", width: "100%" }}
+                    required
+                    value={editingPlato.nombre}
+                    onChange={(e) => setEditingPlato({ ...editingPlato, nombre: e.target.value })}
+                    className="input-editorial"
+                    style={{ padding: "0.52rem 0.75rem", fontSize: "0.88rem" }}
                   />
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Provincia Origen</label>
+                  <select
+                    value={editingPlato.provincia_slug}
+                    onChange={(e) => setEditingPlato({ ...editingPlato, provincia_slug: e.target.value })}
+                    className="input-editorial"
+                    style={{ padding: "0.52rem 0.75rem", fontSize: "0.88rem", cursor: "pointer" }}
+                  >
+                    {PROVINCIAS.map((p) => (
+                      <option key={p.slug} value={p.slug}>{p.nombre}</option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Nombre del Plato</label>
-                <input
-                  type="text"
-                  required
-                  value={editingPlato.nombre}
-                  onChange={(e) => setEditingPlato({ ...editingPlato, nombre: e.target.value })}
-                  style={{ padding: "0.6rem 0.8rem", borderRadius: 10, border: "1px solid var(--color-border)", outline: "none", fontSize: "0.9rem" }}
-                />
-              </div>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Provincia Origen</label>
-                <select
-                  value={editingPlato.provincia_slug}
-                  onChange={(e) => setEditingPlato({ ...editingPlato, provincia_slug: e.target.value })}
-                  style={{ padding: "0.6rem 0.8rem", borderRadius: 10, border: "1px solid var(--color-border)", background: "var(--color-bg-card)", outline: "none", fontSize: "0.9rem", cursor: "pointer" }}
-                >
-                  {PROVINCIAS.map((p) => (
-                    <option key={p.slug} value={p.slug}>{p.nombre}</option>
-                  ))}
-                </select>
-              </div>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Precio Referencial (Bs)</label>
                 <input
                   type="number"
@@ -341,11 +312,49 @@ export default function AdminPlatosPage() {
                   required
                   value={editingPlato.precio_referencial ?? 0}
                   onChange={(e) => setEditingPlato({ ...editingPlato, precio_referencial: Number(e.target.value) })}
-                  style={{ padding: "0.6rem 0.8rem", borderRadius: 10, border: "1px solid var(--color-border)", outline: "none", fontSize: "0.9rem" }}
+                  className="input-editorial"
+                  style={{ padding: "0.52rem 0.75rem", fontSize: "0.88rem", maxWidth: 200 }}
                 />
               </div>
 
-              <div style={{ display: "flex", gap: "1.5rem", marginTop: "0.5rem" }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Descripción del Plato</label>
+                <textarea
+                  rows={3}
+                  value={editingPlato.descripcion || ""}
+                  onChange={(e) => setEditingPlato({ ...editingPlato, descripcion: e.target.value })}
+                  placeholder="Describe cómo se prepara y qué hace especial a este plato tradicional..."
+                  className="input-editorial"
+                  style={{ padding: "0.52rem 0.75rem", fontSize: "0.86rem", resize: "vertical" }}
+                />
+              </div>
+
+              <div className="responsive-2col" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Historia y Tradición</label>
+                  <textarea
+                    rows={3}
+                    value={editingPlato.historia || ""}
+                    onChange={(e) => setEditingPlato({ ...editingPlato, historia: e.target.value })}
+                    placeholder="Origen cultural o historia regional..."
+                    className="input-editorial"
+                    style={{ padding: "0.52rem 0.75rem", fontSize: "0.84rem", resize: "vertical" }}
+                  />
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Ingredientes Principales</label>
+                  <textarea
+                    rows={3}
+                    value={editingPlato.ingredientes || ""}
+                    onChange={(e) => setEditingPlato({ ...editingPlato, ingredientes: e.target.value })}
+                    placeholder="Ej: Carne de res, arroz, papa, huevo, llajwa..."
+                    className="input-editorial"
+                    style={{ padding: "0.52rem 0.75rem", fontSize: "0.84rem", resize: "vertical" }}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: "flex", gap: "1.5rem", marginTop: "0.25rem" }}>
                 <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.85rem", cursor: "pointer", fontWeight: 500 }}>
                   <input
                     type="checkbox"
@@ -366,11 +375,17 @@ export default function AdminPlatosPage() {
                 </label>
               </div>
 
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.75rem", marginTop: "1rem" }}>
+              {modalError && (
+                <div role="alert" style={{ background: "var(--color-danger-bg)", color: "var(--color-danger)", padding: "0.65rem 0.85rem", borderRadius: 10, fontSize: "0.82rem", fontWeight: 500 }}>
+                  {modalError}
+                </div>
+              )}
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.75rem", marginTop: "0.5rem" }}>
                 <button type="button" onClick={() => setEditingPlato(null)} className="btn-secondary" style={{ padding: "0.55rem 1rem", fontSize: "0.85rem" }}>
                   Cancelar
                 </button>
-                <button type="submit" disabled={saving || uploading} className="btn-primary" style={{ padding: "0.55rem 1rem", fontSize: "0.85rem" }}>
+                <button type="submit" disabled={saving} className="btn-primary" style={{ padding: "0.55rem 1rem", fontSize: "0.85rem" }}>
                   {saving ? "Guardando..." : "Guardar Cambios"}
                 </button>
               </div>

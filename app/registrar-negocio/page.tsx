@@ -2,6 +2,8 @@
 
 import { useState, useEffect } from "react";
 import { Store, Sparkles, Check } from "lucide-react";
+import { GoogleMapsInput } from "@/components/GoogleMapsInput";
+import { PROVINCIAS as PROVINCIAS_SEED } from "@/lib/seed-data";
 
 const PLATOS_TIPICOS = [
   "Silpancho", "Pique Macho", "Chajchu", "Chicharrón de Cerdo",
@@ -25,6 +27,9 @@ export default function RegistrarNegocioPage() {
   const [emailPropietario, setEmailPropietario] = useState("");
   const [platosSeleccionados, setPlatosSeleccionados] = useState<string[]>([]);
   const [especialidades, setEspecialidades] = useState("");
+  const [googleMapsUrl, setGoogleMapsUrl] = useState("");
+  const [lat, setLat] = useState<number | null>(null);
+  const [lng, setLng] = useState<number | null>(null);
   const [autoFilled, setAutoFilled] = useState(false);
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
@@ -68,8 +73,9 @@ export default function RegistrarNegocioPage() {
           provincia,
           platos: platosSeleccionados.join(", "),
           especialidades,
-          lat: -17.3935 + (Math.random() - 0.5) * 0.03,
-          lng: -66.1570 + (Math.random() - 0.5) * 0.03,
+          google_maps_url: googleMapsUrl || null,
+          lat,
+          lng,
         }),
       });
 
@@ -82,6 +88,9 @@ export default function RegistrarNegocioPage() {
         setEmailPropietario("");
         setPlatosSeleccionados([]);
         setEspecialidades("");
+        setGoogleMapsUrl("");
+        setLat(null);
+        setLng(null);
         setTimeout(() => setSuccess(false), 8000);
       } else {
         const data = await res.json().catch(() => ({}));
@@ -276,6 +285,28 @@ export default function RegistrarNegocioPage() {
               className="input-editorial"
             />
           </div>
+
+          <GoogleMapsInput
+            googleMapsUrl={googleMapsUrl}
+            lat={lat}
+            lng={lng}
+            label="Ubicación exacta en Google Maps (recomendado)"
+            helperText="Pega el enlace de Google Maps de tu local para ubicarlo en el mapa GPS de Cochabamba. Si no lo tienes a mano, puedes dejarlo vacío y completarlo luego."
+            onChange={(next) => {
+              setGoogleMapsUrl(next.googleMapsUrl);
+              setLat(next.lat);
+              setLng(next.lng);
+              if (next.provinciaSlug) {
+                const matchedProv = PROVINCIAS_SEED.find((p) => p.slug === next.provinciaSlug);
+                if (matchedProv) {
+                  const shortOption = PROVINCIAS.find((opt) =>
+                    matchedProv.nombre.toLowerCase().includes(opt.toLowerCase())
+                  );
+                  if (shortOption) setProvincia(shortOption);
+                }
+              }
+            }}
+          />
 
           <div className="responsive-2col" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem" }}>
             <div>

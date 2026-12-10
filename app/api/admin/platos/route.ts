@@ -9,6 +9,7 @@ import {
 import {
   sanitizeName,
   sanitizeText,
+  sanitizeOptionalText,
   sanitizeNumber,
   isValidImageRef,
 } from "@/lib/validation";
@@ -59,7 +60,9 @@ export async function POST(request: NextRequest) {
         destacado: !!body.destacado,
         activo: body.activo !== false,
         imagen_url: imagen,
-        descripcion: body.descripcion ? sanitizeText(body.descripcion, 1000) : "",
+        descripcion: body.descripcion ? sanitizeText(body.descripcion, 2000) : "",
+        historia: sanitizeOptionalText(body.historia, 2000),
+        ingredientes: sanitizeOptionalText(body.ingredientes, 1500),
       });
       return NextResponse.json({ success: true, plato });
     }
@@ -91,6 +94,15 @@ export async function POST(request: NextRequest) {
       }
       if (body.destacado !== undefined) patch.destacado = !!body.destacado;
       if (body.activo !== undefined) patch.activo = !!body.activo;
+      if (body.descripcion !== undefined) {
+        patch.descripcion = body.descripcion ? sanitizeText(body.descripcion, 2000) : "";
+      }
+      if (body.historia !== undefined) {
+        patch.historia = sanitizeOptionalText(body.historia, 2000);
+      }
+      if (body.ingredientes !== undefined) {
+        patch.ingredientes = sanitizeOptionalText(body.ingredientes, 1500);
+      }
       if (body.imagen_url !== undefined) {
         const imagen = body.imagen_url ? String(body.imagen_url) : null;
         if (imagen && !isValidImageRef(imagen)) {

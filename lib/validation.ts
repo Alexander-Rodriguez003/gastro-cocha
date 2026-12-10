@@ -79,6 +79,14 @@ export function isValidImageRef(value: string): boolean {
   return isValidUrl(value);
 }
 
+/** Valida que una URL sea un enlace externo seguro o nulo. */
+export function sanitizeOptionalUrl(url: string | null | undefined, maxLength = 800): string | null {
+  if (!url) return null;
+  const trimmed = String(url).trim().slice(0, maxLength);
+  if (!trimmed) return null;
+  return isValidUrl(trimmed) ? trimmed : null;
+}
+
 export function isValidName(name: string): boolean {
   const cleaned = sanitizeName(name);
   return cleaned.length >= 2;

@@ -12,6 +12,7 @@ export async function GET(request: NextRequest) {
       slug: l.slug,
       lat: l.lat,
       lng: l.lng,
+      google_maps_url: l.google_maps_url ?? null,
       direccion: l.direccion,
     }));
     return NextResponse.json(data);

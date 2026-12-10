@@ -1,8 +1,11 @@
 "use client";
 import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
-import { ChevronLeft, Search, MapPin, Eye, EyeOff, ExternalLink, Edit, Trash2, Plus, X } from "lucide-react";
+import { ChevronLeft, Search, MapPin, Eye, EyeOff, ExternalLink, Edit, Trash2, Plus, X, Mail, Utensils } from "lucide-react";
 import { PROVINCIAS } from "@/lib/seed-data";
+import { ImageUpload } from "@/components/ImageUpload";
+import { GoogleMapsInput } from "@/components/GoogleMapsInput";
+import { buildGoogleMapsHref } from "@/lib/maps";
 
 interface LugarRow {
   id: number;
@@ -11,32 +14,55 @@ interface LugarRow {
   provincia_slug: string;
   direccion: string | null;
   telefono: string | null;
+  descripcion: string | null;
+  email_propietario: string | null;
+  nombre_propietario: string | null;
   lat: number;
   lng: number;
+  google_maps_url: string | null;
   activo: boolean;
   aprobado: boolean;
   imagen_url: string | null;
+  plato_ids: number[];
 }
+
+interface PlatoOption {
+  id: number;
+  nombre: string;
+}
+
+type EditableLugar = Omit<LugarRow, "lat" | "lng"> & { lat: number | null; lng: number | null };
 
 export default function AdminLugaresPage() {
   const [search, setSearch] = useState("");
   const [lugares, setLugares] = useState<LugarRow[]>([]);
+  const [allPlatos, setAllPlatos] = useState<PlatoOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState("");
-  const [editingLugar, setEditingLugar] = useState<LugarRow | null>(null);
+  const [modalError, setModalError] = useState("");
+  const [editingLugar, setEditingLugar] = useState<EditableLugar | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [uploading, setUploading] = useState(false);
 
   const loadLugares = useCallback(async () => {
     try {
-      const res = await fetch("/api/admin/lugares", { cache: "no-store" });
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const [lugaresRes, platosRes] = await Promise.all([
+        fetch("/api/admin/lugares", { cache: "no-store" }),
+        fetch("/api/admin/platos", { cache: "no-store" }),
+      ]);
+      const data = await lugaresRes.json();
+      if (lugaresRes.ok && data.success) {
         setLugares(data.lugares);
         setListError("");
       } else {
         setListError(data.error || "No se pudieron cargar los locales.");
+      }
+
+      if (platosRes.ok) {
+        const pData = await platosRes.json();
+        if (pData.success && Array.isArray(pData.platos)) {
+          setAllPlatos(pData.platos.map((p: any) => ({ id: p.id, nombre: p.nombre })));
+        }
       }
     } catch {
       setListError("Error de conexión al cargar los locales.");
@@ -90,11 +116,13 @@ export default function AdminLugaresPage() {
 
   const handleEditClick = (lugar: LugarRow) => {
     setIsNew(false);
-    setEditingLugar({ ...lugar });
+    setModalError("");
+    setEditingLugar({ ...lugar, plato_ids: [...(lugar.plato_ids || [])] });
   };
 
   const handleCreateLugar = () => {
     setIsNew(true);
+    setModalError("");
     setEditingLugar({
       id: 0,
       nombre: "",
@@ -102,17 +130,36 @@ export default function AdminLugaresPage() {
       provincia_slug: "cercado",
       direccion: "",
       telefono: "",
+      descripcion: "",
+      email_propietario: "",
+      nombre_propietario: "",
       lat: -17.3895,
       lng: -66.1568,
+      google_maps_url: "",
       activo: true,
       aprobado: true,
       imagen_url: null,
+      plato_ids: [],
+    });
+  };
+
+  const togglePlatoInLugar = (platoId: number) => {
+    setEditingLugar((prev) => {
+      if (!prev) return prev;
+      const exists = prev.plato_ids.includes(platoId);
+      return {
+        ...prev,
+        plato_ids: exists
+          ? prev.plato_ids.filter((id) => id !== platoId)
+          : [...prev.plato_ids, platoId],
+      };
     });
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingLugar) return;
+    setModalError("");
     setSaving(true);
     try {
       const payload: Record<string, unknown> = {
@@ -121,11 +168,16 @@ export default function AdminLugaresPage() {
         provincia_slug: editingLugar.provincia_slug,
         direccion: editingLugar.direccion,
         telefono: editingLugar.telefono,
+        descripcion: editingLugar.descripcion,
+        nombre_propietario: editingLugar.nombre_propietario,
+        email_propietario: editingLugar.email_propietario,
         lat: editingLugar.lat,
         lng: editingLugar.lng,
+        google_maps_url: editingLugar.google_maps_url || null,
         activo: editingLugar.activo,
         aprobado: editingLugar.aprobado,
         imagen_url: editingLugar.imagen_url,
+        plato_ids: editingLugar.plato_ids,
       };
       if (!isNew) payload.id = editingLugar.id;
 
@@ -140,31 +192,9 @@ export default function AdminLugaresPage() {
       setEditingLugar(null);
       await loadLugares();
     } catch (e: any) {
-      alert(e.message || "Error al guardar el local.");
+      setModalError(e.message || "Error al guardar el local.");
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setUploading(true);
-    try {
-      const formData = new FormData();
-      formData.append("file", file);
-      const res = await fetch("/api/upload", { method: "POST", body: formData });
-      const data = await res.json();
-      if (res.ok && data.url) {
-        setEditingLugar((prev) => (prev ? { ...prev, imagen_url: data.url } : prev));
-      } else {
-        alert("Error al subir la imagen: " + (data.error || "desconocido"));
-      }
-    } catch {
-      alert("Error de conexión al subir la imagen.");
-    } finally {
-      setUploading(false);
-      e.target.value = "";
     }
   };
 
@@ -225,15 +255,20 @@ export default function AdminLugaresPage() {
                 {lugar.telefono && (
                   <div style={{ color: "var(--color-text-muted)", fontSize: "0.8rem" }}>📞 {lugar.telefono}</div>
                 )}
+                {lugar.email_propietario && (
+                  <div style={{ color: "var(--color-text-muted)", fontSize: "0.78rem", display: "flex", alignItems: "center", gap: 4 }}>
+                    <Mail size={12} /> {lugar.email_propietario}
+                  </div>
+                )}
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: "1rem" }}>
                 <a
-                  href={`https://www.google.com/maps?q=${lugar.lat},${lugar.lng}`}
+                  href={buildGoogleMapsHref(lugar)}
                   target="_blank"
                   rel="noopener noreferrer"
                   style={{ color: "var(--color-primary)", fontSize: "0.8rem", display: "flex", alignItems: "center", gap: 3, textDecoration: "none" }}
                 >
-                  <ExternalLink size={14} /> Ver mapa
+                  <ExternalLink size={14} /> {lugar.google_maps_url ? "Maps (link)" : "Ver mapa"}
                 </a>
                 <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
                   <button onClick={() => handleEditClick(lugar)} style={{ background: "none", border: "none", cursor: "pointer", padding: 4 }} title="Editar">
@@ -260,7 +295,7 @@ export default function AdminLugaresPage() {
         }}>
           <div style={{
             background: "var(--color-bg-card)", borderRadius: 16, border: "1px solid var(--color-border)",
-            width: "100%", maxWidth: 500, boxShadow: "0 20px 25px -5px rgba(0,0,0,0.1), 0 10px 10px -5px rgba(0,0,0,0.04)",
+            width: "100%", maxWidth: 620, boxShadow: "0 20px 25px -5px rgba(0,0,0,0.1), 0 10px 10px -5px rgba(0,0,0,0.04)",
             overflow: "hidden", display: "flex", flexDirection: "column"
           }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1.25rem 1.5rem", borderBottom: "1px solid var(--color-border)", background: "color-mix(in srgb, var(--color-primary) 4%, transparent)" }}>
@@ -272,112 +307,160 @@ export default function AdminLugaresPage() {
               </button>
             </div>
 
-            <form onSubmit={handleSaveEdit} style={{ padding: "1.5rem", display: "flex", flexDirection: "column", gap: "0.85rem", overflowY: "auto", maxHeight: "80vh" }}>
-              <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, marginBottom: "0.5rem" }}>
-                <div style={{
-                  width: 90, height: 90, borderRadius: 12, overflow: "hidden",
-                  background: "var(--color-border)", display: "flex", alignItems: "center", justifyContent: "center",
-                  border: "2px dashed rgba(217, 119, 6, 0.3)"
-                }}>
-                  {editingLugar.imagen_url ? (
-                    <img src={editingLugar.imagen_url} alt="Vista previa" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
-                  ) : (
-                    <span style={{ fontSize: "2rem" }}>📍</span>
-                  )}
-                </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 4, width: "100%" }}>
-                  <label style={{ fontSize: "0.75rem", fontWeight: 700, color: "var(--color-primary-dark)", textAlign: "center" }}>
-                    {uploading ? "Subiendo imagen..." : "Subir foto del local"}
-                  </label>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    onChange={handleImageUpload}
-                    disabled={uploading}
-                    style={{ fontSize: "0.75rem", alignSelf: "center", cursor: "pointer" }}
-                  />
-                  <span style={{ fontSize: "0.7rem", color: "var(--color-text-muted)", textAlign: "center" }}>o pega un enlace de internet abajo:</span>
+            <form onSubmit={handleSaveEdit} style={{ padding: "1.5rem", display: "flex", flexDirection: "column", gap: "0.95rem", overflowY: "auto", maxHeight: "82vh" }}>
+              <ImageUpload
+                label="Fotografía del local"
+                currentUrl={editingLugar.imagen_url || ""}
+                onUrlChange={(url) =>
+                  setEditingLugar((prev) => (prev ? { ...prev, imagen_url: url || null } : prev))
+                }
+                placeholder="https://ejemplo.com/foto-restaurante.jpg"
+                compact
+              />
+
+              <div className="responsive-2col" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Nombre del Local *</label>
                   <input
                     type="text"
-                    placeholder="https://ejemplo.com/foto-restaurante.jpg"
-                    value={editingLugar.imagen_url || ""}
-                    onChange={(e) => setEditingLugar({ ...editingLugar, imagen_url: e.target.value })}
-                    style={{ padding: "0.45rem 0.65rem", borderRadius: 8, border: "1px solid var(--color-border)", outline: "none", fontSize: "0.8rem", width: "100%" }}
-                  />
-                </div>
-              </div>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Nombre del Local</label>
-                <input
-                  type="text"
-                  required
-                  value={editingLugar.nombre}
-                  onChange={(e) => setEditingLugar({ ...editingLugar, nombre: e.target.value })}
-                  style={{ padding: "0.55rem 0.75rem", borderRadius: 10, border: "1px solid var(--color-border)", outline: "none", fontSize: "0.9rem" }}
-                />
-              </div>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Dirección</label>
-                <input
-                  type="text"
-                  required
-                  value={editingLugar.direccion || ""}
-                  onChange={(e) => setEditingLugar({ ...editingLugar, direccion: e.target.value })}
-                  style={{ padding: "0.55rem 0.75rem", borderRadius: 10, border: "1px solid var(--color-border)", outline: "none", fontSize: "0.9rem" }}
-                />
-              </div>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Provincia Origen</label>
-                <select
-                  value={editingLugar.provincia_slug}
-                  onChange={(e) => setEditingLugar({ ...editingLugar, provincia_slug: e.target.value })}
-                  style={{ padding: "0.55rem 0.75rem", borderRadius: 10, border: "1px solid var(--color-border)", background: "var(--color-bg-card)", outline: "none", fontSize: "0.9rem", cursor: "pointer" }}
-                >
-                  {PROVINCIAS.map((p) => (
-                    <option key={p.slug} value={p.slug}>{p.nombre}</option>
-                  ))}
-                </select>
-              </div>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Teléfono de Contacto</label>
-                <input
-                  type="text"
-                  value={editingLugar.telefono || ""}
-                  onChange={(e) => setEditingLugar({ ...editingLugar, telefono: e.target.value })}
-                  style={{ padding: "0.55rem 0.75rem", borderRadius: 10, border: "1px solid var(--color-border)", outline: "none", fontSize: "0.9rem" }}
-                />
-              </div>
-
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
-                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Latitud (GPS)</label>
-                  <input
-                    type="number"
-                    step="any"
                     required
-                    value={editingLugar.lat}
-                    onChange={(e) => setEditingLugar({ ...editingLugar, lat: Number(e.target.value) })}
-                    style={{ padding: "0.55rem 0.75rem", borderRadius: 10, border: "1px solid var(--color-border)", outline: "none", fontSize: "0.9rem" }}
+                    value={editingLugar.nombre}
+                    onChange={(e) => setEditingLugar({ ...editingLugar, nombre: e.target.value })}
+                    className="input-editorial"
+                    style={{ padding: "0.52rem 0.75rem", fontSize: "0.88rem" }}
                   />
                 </div>
+
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Longitud (GPS)</label>
+                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Provincia</label>
+                  <select
+                    value={editingLugar.provincia_slug}
+                    onChange={(e) => setEditingLugar({ ...editingLugar, provincia_slug: e.target.value })}
+                    className="input-editorial"
+                    style={{ padding: "0.52rem 0.75rem", fontSize: "0.88rem", cursor: "pointer" }}
+                  >
+                    {PROVINCIAS.map((p) => (
+                      <option key={p.slug} value={p.slug}>{p.nombre}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="responsive-2col" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Dirección *</label>
                   <input
-                    type="number"
-                    step="any"
+                    type="text"
                     required
-                    value={editingLugar.lng}
-                    onChange={(e) => setEditingLugar({ ...editingLugar, lng: Number(e.target.value) })}
-                    style={{ padding: "0.55rem 0.75rem", borderRadius: 10, border: "1px solid var(--color-border)", outline: "none", fontSize: "0.9rem" }}
+                    value={editingLugar.direccion || ""}
+                    onChange={(e) => setEditingLugar({ ...editingLugar, direccion: e.target.value })}
+                    className="input-editorial"
+                    style={{ padding: "0.52rem 0.75rem", fontSize: "0.88rem" }}
+                  />
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Teléfono de Contacto</label>
+                  <input
+                    type="text"
+                    value={editingLugar.telefono || ""}
+                    onChange={(e) => setEditingLugar({ ...editingLugar, telefono: e.target.value })}
+                    className="input-editorial"
+                    style={{ padding: "0.52rem 0.75rem", fontSize: "0.88rem" }}
                   />
                 </div>
               </div>
 
-              <div style={{ display: "flex", gap: "1.5rem", marginTop: "0.4rem" }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Descripción del local</label>
+                <textarea
+                  rows={2}
+                  value={editingLugar.descripcion || ""}
+                  onChange={(e) => setEditingLugar({ ...editingLugar, descripcion: e.target.value })}
+                  placeholder="Historia, ambiente, horarios o detalles que destacan al local..."
+                  className="input-editorial"
+                  style={{ padding: "0.52rem 0.75rem", fontSize: "0.86rem", resize: "vertical" }}
+                />
+              </div>
+
+              <div className="responsive-2col" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Nombre del propietario</label>
+                  <input
+                    type="text"
+                    value={editingLugar.nombre_propietario || ""}
+                    onChange={(e) => setEditingLugar({ ...editingLugar, nombre_propietario: e.target.value })}
+                    placeholder="Opcional"
+                    className="input-editorial"
+                    style={{ padding: "0.52rem 0.75rem", fontSize: "0.86rem" }}
+                  />
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)" }}>Email del propietario (para /owner)</label>
+                  <input
+                    type="email"
+                    value={editingLugar.email_propietario || ""}
+                    onChange={(e) => setEditingLugar({ ...editingLugar, email_propietario: e.target.value })}
+                    placeholder="dueno@negocio.bo"
+                    className="input-editorial"
+                    style={{ padding: "0.52rem 0.75rem", fontSize: "0.86rem" }}
+                  />
+                </div>
+              </div>
+
+              <GoogleMapsInput
+                googleMapsUrl={editingLugar.google_maps_url || ""}
+                lat={editingLugar.lat}
+                lng={editingLugar.lng}
+                requireCoords
+                onChange={(next) =>
+                  setEditingLugar((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          google_maps_url: next.googleMapsUrl,
+                          lat: next.lat,
+                          lng: next.lng,
+                          provincia_slug: next.provinciaSlug || prev.provincia_slug,
+                        }
+                      : prev
+                  )
+                }
+              />
+
+              {allPlatos.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--color-text-muted)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    <Utensils size={13} /> Platos típicos que sirve ({editingLugar.plato_ids.length} seleccionados)
+                  </label>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "0.4rem", maxHeight: 130, overflowY: "auto", padding: "0.5rem", border: "1px solid var(--color-border)", borderRadius: "var(--radius-md)", background: "var(--color-cream)" }}>
+                    {allPlatos.map((pl) => {
+                      const active = editingLugar.plato_ids.includes(pl.id);
+                      return (
+                        <button
+                          key={pl.id}
+                          type="button"
+                          onClick={() => togglePlatoInLugar(pl.id)}
+                          style={{
+                            padding: "0.28rem 0.65rem",
+                            borderRadius: "var(--radius-pill)",
+                            fontSize: "0.74rem",
+                            fontWeight: 600,
+                            cursor: "pointer",
+                            border: active ? "1px solid var(--color-forest)" : "1px solid var(--color-border)",
+                            background: active ? "var(--color-forest)" : "var(--color-bg-card)",
+                            color: active ? "#FFFFFF" : "var(--color-ink)",
+                          }}
+                        >
+                          {active ? "✓ " : ""}{pl.nombre}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: "flex", gap: "1.5rem", marginTop: "0.25rem" }}>
                 <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.85rem", cursor: "pointer", fontWeight: 500 }}>
                   <input
                     type="checkbox"
@@ -398,11 +481,17 @@ export default function AdminLugaresPage() {
                 </label>
               </div>
 
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.75rem", marginTop: "0.75rem" }}>
+              {modalError && (
+                <div role="alert" style={{ background: "var(--color-danger-bg)", color: "var(--color-danger)", padding: "0.65rem 0.85rem", borderRadius: 10, fontSize: "0.82rem", fontWeight: 500 }}>
+                  {modalError}
+                </div>
+              )}
+
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.75rem", marginTop: "0.5rem" }}>
                 <button type="button" onClick={() => setEditingLugar(null)} className="btn-secondary" style={{ padding: "0.5rem 1rem", fontSize: "0.85rem" }}>
                   Cancelar
                 </button>
-                <button type="submit" disabled={saving || uploading} className="btn-primary" style={{ padding: "0.5rem 1rem", fontSize: "0.85rem" }}>
+                <button type="submit" disabled={saving} className="btn-primary" style={{ padding: "0.5rem 1rem", fontSize: "0.85rem" }}>
                   {saving ? "Guardando..." : "Guardar Cambios"}
                 </button>
               </div>

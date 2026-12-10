@@ -16,6 +16,7 @@ export async function GET() {
         targetName: isLugar
           ? r.lugar?.nombre || `Local #${r.lugar_id}`
           : r.plato?.nombre || `Plato #${r.plato_id}`,
+        especialidadNombre: r.especialidad_nombre || null,
         targetSlug: isLugar ? r.lugar?.slug || "" : r.plato?.slug || "",
         rating: r.rating,
         titulo: r.titulo || "",

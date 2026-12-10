@@ -1,11 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Star, MapPin, ChevronLeft, Phone, Sparkles, MessageSquare, ArrowRight, Compass, Utensils, Navigation, CheckCircle2 } from "lucide-react";
 import Link from "next/link";
 import type { Lugar, Resena, PlatoConPivot } from "@/lib/types";
 import { OptimizedImage } from "./OptimizedImage";
 import { ReviewForm } from "./ReviewForm";
+import { buildGoogleMapsHref } from "@/lib/maps";
+import { trackInteraction, trackSessionView } from "@/lib/metrics-client";
 
 interface NegocioDetailViewProps {
   initialLugar: Lugar;
@@ -16,6 +18,26 @@ interface NegocioDetailViewProps {
 export function NegocioDetailView({ initialLugar, platos, resenas }: NegocioDetailViewProps) {
   const lugar = initialLugar;
   const [localResenas, setLocalResenas] = useState<Resena[]>(resenas);
+  const [selectedEspecialidad, setSelectedEspecialidad] = useState<string>("");
+
+  useEffect(() => {
+    trackSessionView(`lugar_${lugar.id}`, {
+      tipo: "view",
+      entidad_tipo: "lugar",
+      lugar_id: lugar.id,
+    });
+  }, [lugar.id]);
+
+  const handleReviewSpecialty = (specName: string) => {
+    setSelectedEspecialidad(specName);
+    trackSessionView(`esp_${lugar.id}_${specName.toLowerCase()}`, {
+      tipo: "view",
+      entidad_tipo: "especialidad",
+      lugar_id: lugar.id,
+      especialidad_nombre: specName,
+    });
+    document.getElementById("resenas-seccion")?.scrollIntoView({ behavior: "smooth" });
+  };
 
   const hasReviews = localResenas.length > 0;
   const avgRating = hasReviews
@@ -135,9 +157,16 @@ export function NegocioDetailView({ initialLugar, platos, resenas }: NegocioDeta
 
           <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap", paddingTop: "0.5rem", borderTop: "1px solid rgba(255,255,255,0.16)" }}>
             <a
-              href={`https://www.google.com/maps/search/?api=1&query=${lugar.lat},${lugar.lng}`}
+              href={buildGoogleMapsHref(lugar)}
               target="_blank"
               rel="noopener noreferrer"
+              onClick={() =>
+                trackInteraction({
+                  tipo: "map_click",
+                  entidad_tipo: "lugar",
+                  lugar_id: lugar.id,
+                })
+              }
               style={{
                 background: "var(--color-amber)",
                 color: "#FFFFFF",
@@ -258,38 +287,70 @@ export function NegocioDetailView({ initialLugar, platos, resenas }: NegocioDeta
                 </p>
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(290px, 1fr))", gap: "1.25rem" }}>
-                {lugar.especialidades.map((spec) => (
-                  <div
-                    key={spec.id}
-                    className="card"
-                    style={{
-                      padding: "1.15rem",
-                      display: "flex",
-                      gap: "1rem",
-                      alignItems: "center",
-                    }}
-                  >
-                    <OptimizedImage
-                      src={spec.imagen_url}
-                      alt={spec.nombre}
-                      width={70}
-                      height={70}
-                      style={{ width: 70, height: 70, borderRadius: "var(--radius-md)", objectFit: "cover", background: "var(--color-amber-light)", flexShrink: 0 }}
-                    />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <h4 style={{ fontFamily: "var(--font-serif)", fontWeight: 700, fontSize: "1.05rem", color: "var(--color-ink)" }}>
-                        {spec.nombre}
-                      </h4>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", marginTop: 8 }}>
-                        <span style={{ fontWeight: 700, color: "var(--color-forest)", fontSize: "1rem", fontFamily: "var(--font-serif)", whiteSpace: "nowrap" }}>
-                          {spec.precio} Bs
-                        </span>
-                        <span className="badge badge-primary">Especialidad</span>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))", gap: "1.25rem" }}>
+                {lugar.especialidades.map((spec) => {
+                  const specLower = spec.nombre.trim().toLowerCase();
+                  const specRevs = localResenas.filter(
+                    (r) => r.especialidad_nombre && r.especialidad_nombre.trim().toLowerCase() === specLower
+                  );
+                  const revCount = specRevs.length > 0 ? specRevs.length : (spec.total_resenas ?? 0);
+                  const revAvg =
+                    specRevs.length > 0
+                      ? Number((specRevs.reduce((s, r) => s + r.rating, 0) / specRevs.length).toFixed(1))
+                      : spec.promedio_rating;
+
+                  return (
+                    <div
+                      key={spec.id}
+                      className="card"
+                      style={{
+                        padding: "1.15rem",
+                        display: "flex",
+                        flexDirection: "column",
+                        justifyContent: "space-between",
+                        gap: "0.9rem",
+                      }}
+                    >
+                      <div style={{ display: "flex", gap: "1rem", alignItems: "center" }}>
+                        <OptimizedImage
+                          src={spec.imagen_url}
+                          alt={spec.nombre}
+                          width={74}
+                          height={74}
+                          style={{ width: 74, height: 74, borderRadius: "var(--radius-md)", objectFit: "cover", background: "var(--color-amber-light)", flexShrink: 0 }}
+                        />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.4rem", marginBottom: 4 }}>
+                            <span className="badge badge-primary" style={{ fontSize: "0.66rem" }}>Especialidad</span>
+                            {revCount > 0 && revAvg != null ? (
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: "0.78rem", fontWeight: 700, color: "var(--color-primary-dark)" }}>
+                                <Star size={12} fill="var(--color-amber)" color="var(--color-amber)" />
+                                {revAvg.toFixed(1)} ({revCount})
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: "0.74rem", color: "var(--color-muted)" }}>Sin reseñas</span>
+                            )}
+                          </div>
+                          <h4 style={{ fontFamily: "var(--font-serif)", fontWeight: 700, fontSize: "1.05rem", color: "var(--color-ink)", lineHeight: 1.25 }}>
+                            {spec.nombre}
+                          </h4>
+                          <span style={{ fontWeight: 700, color: "var(--color-forest)", fontSize: "0.98rem", fontFamily: "var(--font-serif)", display: "inline-block", marginTop: 4 }}>
+                            {spec.precio} Bs
+                          </span>
+                        </div>
                       </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleReviewSpecialty(spec.nombre)}
+                        className="btn-secondary"
+                        style={{ width: "100%", justifyContent: "center", padding: "0.45rem 0.9rem", fontSize: "0.8rem" }}
+                      >
+                        <MessageSquare size={14} /> Opinar sobre esta especialidad
+                      </button>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -310,6 +371,9 @@ export function NegocioDetailView({ initialLugar, platos, resenas }: NegocioDeta
           <ReviewForm
             lugarSlug={lugar.slug}
             targetLabel={lugar.nombre}
+            especialidades={lugar.especialidades}
+            selectedEspecialidad={selectedEspecialidad}
+            onEspecialidadChange={setSelectedEspecialidad}
             onReviewAdded={(newResena) => setLocalResenas((prev) => [newResena, ...prev])}
           />
 
@@ -324,9 +388,16 @@ export function NegocioDetailView({ initialLugar, platos, resenas }: NegocioDeta
                     borderColor: resena.user_id === 99 ? "var(--color-amber)" : "var(--color-border)",
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.5rem", marginBottom: "0.55rem" }}>
-                    <div style={{ fontWeight: 700, fontSize: "1rem", color: "var(--color-ink)", fontFamily: "var(--font-serif)" }}>
-                      {resena.titulo || "Recomendado"}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.5rem", marginBottom: "0.55rem", flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.55rem", flexWrap: "wrap" }}>
+                      <div style={{ fontWeight: 700, fontSize: "1rem", color: "var(--color-ink)", fontFamily: "var(--font-serif)" }}>
+                        {resena.titulo || "Recomendado"}
+                      </div>
+                      {resena.especialidad_nombre && (
+                        <span className="badge badge-primary" style={{ fontSize: "0.68rem" }}>
+                          <Sparkles size={11} /> {resena.especialidad_nombre}
+                        </span>
+                      )}
                     </div>
                     <div className="stars" style={{ fontSize: "0.85rem", whiteSpace: "nowrap" }}>
                       {"★".repeat(resena.rating)}{"☆".repeat(5 - resena.rating)}

@@ -59,6 +59,8 @@ Definidas en `.env.local` (nunca se commitea):
 3. Crear un bucket de Storage llamado **`gastro-images`** y marcarlo como público (para fotos de platos y locales).
 4. Copiar `URL`, `anon key` y `service_role key` a `.env.local` y a Vercel.
 
+Para actualizar una base existente, ejecuta `supabase-migration.sql` en el **SQL Editor** antes de publicar la nueva versión. Añade los campos de Maps, la tabla de métricas y las operaciones de catálogo sin modificar los datos existentes.
+
 Tablas principales: `provincias`, `platos`, `lugares`, `plato_lugar`, `resenas`, `solicitudes`, `users`, `favoritos`, `fotos`, `app_settings`.
 
 ## Roles y autenticación

@@ -1,8 +1,29 @@
 import { cache } from 'react';
 import { getServiceSupabase } from './supabase';
 import type { Provincia, Plato, Lugar, Resena, LugarConPivot, PlatoConPivot, Especialidad } from './types';
+import {
+  computeBayesianRating,
+  computeGlobalPriorMean,
+  computeTrendingScore,
+  sortHistoricRanking,
+  sortTrendingRanking,
+  type InteractionSignal,
+} from './ranking';
 
 const db = () => getServiceSupabase();
+
+function isMissingColumnOrTableError(error: any): boolean {
+  const code = String(error?.code || "");
+  const msg = String(error?.message || "").toLowerCase();
+  return (
+    code === "PGRST204" ||
+    code === "42703" ||
+    code === "42P01" ||
+    msg.includes("column") ||
+    msg.includes("schema cache") ||
+    msg.includes("does not exist")
+  );
+}
 
 function mapProvincia(row: any): Provincia {
   return {
@@ -49,6 +70,7 @@ function mapLugar(row: any): Lugar {
     sitio_web: row.sitio_web,
     lat: Number(row.lat),
     lng: Number(row.lng),
+    google_maps_url: row.google_maps_url ?? null,
     activo: row.activo,
     aprobado: row.aprobado,
     contacto_propietario: row.contacto_propietario,
@@ -155,8 +177,34 @@ export const getLugarDetail = cache(async (slug: string): Promise<{ lugar: Lugar
     .eq('is_approved', true)
     .order('created_at', { ascending: false });
 
-  return { lugar: mapLugar(lugar), platos, resenas: (resenas || []).map(mapResena) };
+  const mappedResenas = (resenas || []).map(mapResena);
+  const mappedLugar = mapLugar(lugar);
+  if (mappedLugar.especialidades && mappedLugar.especialidades.length > 0) {
+    mappedLugar.especialidades = mappedLugar.especialidades.map((esp) => {
+      const espName = esp.nombre.trim().toLowerCase();
+      const espRevs = mappedResenas.filter(
+        (r) => r.especialidad_nombre && r.especialidad_nombre.trim().toLowerCase() === espName
+      );
+      const count = espRevs.length;
+      const avg = count > 0
+        ? Number((espRevs.reduce((s, r) => s + r.rating, 0) / count).toFixed(2))
+        : null;
+      return { ...esp, total_resenas: count, promedio_rating: avg };
+    });
+  }
+
+  return { lugar: mappedLugar, platos, resenas: mappedResenas };
 });
+
+export async function getAllPlatosActive(): Promise<Plato[]> {
+  const { data, error } = await db()
+    .from('platos')
+    .select('*, provincias(*)')
+    .eq('activo', true)
+    .order('nombre');
+  if (error) throw error;
+  return (data || []).map(mapPlato);
+}
 
 export async function getAllSlugsForSitemap(): Promise<{
   provincias: string[];
@@ -179,84 +227,194 @@ export async function getAllSlugsForSitemap(): Promise<{
   }
 }
 
-export async function getRankingGlobal(): Promise<any[]> {
-  const { data: platos } = await db().from('platos').select('*, provincias(*)').eq('activo', true);
-  if (!platos) return [];
+async function loadRankingRows<Row extends { id: number }>(
+  fetchPage: (afterId: number) => PromiseLike<{ data: Row[] | null; error: unknown }>,
+): Promise<Row[]> {
+  const rows: Row[] = [];
+  let afterId = 0;
+  while (true) {
+    const { data, error } = await fetchPage(afterId);
+    if (error) throw error;
+    if (!data?.length) return rows;
+    rows.push(...data);
+    afterId = data[data.length - 1].id;
+  }
+}
 
-  const { data: allResenas } = await db().from('resenas').select('*').eq('is_approved', true);
+async function getRecentMetricsSafe() {
+  try {
+    const sinceIso = new Date(Date.now() - 35 * 86_400_000).toISOString();
+    const client = db();
+    return await loadRankingRows((afterId) => client
+      .from('metricas_interaccion')
+      .select('id, tipo, entidad_tipo, plato_id, lugar_id, especialidad_nombre, created_at')
+      .gte('created_at', sinceIso)
+      .gt('id', afterId)
+      .order('id')
+      .limit(500));
+  } catch (error) {
+    if (!isMissingColumnOrTableError(error)) console.error('Error leyendo métricas del ranking:', error);
+    return [];
+  }
+}
+
+export async function recordInteractionMetric(input: {
+  tipo: 'view' | 'map_click';
+  entidad_tipo: 'plato' | 'lugar' | 'especialidad';
+  plato_id?: number | null;
+  lugar_id?: number | null;
+  especialidad_nombre?: string | null;
+}): Promise<void> {
+  try {
+    const { error } = await db().from('metricas_interaccion').insert({
+      tipo: input.tipo,
+      entidad_tipo: input.entidad_tipo,
+      plato_id: input.plato_id ?? null,
+      lugar_id: input.lugar_id ?? null,
+      especialidad_nombre: input.especialidad_nombre ?? null,
+    });
+    if (error && !isMissingColumnOrTableError(error)) {
+      console.error("Error recording interaction metric:", error.message);
+    }
+  } catch {
+    // Never fail page/API execution due to telemetry
+  }
+}
+
+async function buildRankingDataset(): Promise<any[]> {
+  const client = db();
+  const [platos, resenasList, lugaresList, metrics] = await Promise.all([
+    loadRankingRows((afterId) => client.from('platos').select('*, provincias(*)').eq('activo', true)
+      .gt('id', afterId).order('id').limit(500)),
+    loadRankingRows((afterId) => client.from('resenas')
+      .select('id, plato_id, lugar_id, especialidad_nombre, rating, fecha_visita, created_at')
+      .eq('is_approved', true).gt('id', afterId).order('id').limit(500)),
+    loadRankingRows((afterId) => client.from('lugares').select('*, provincias(*)')
+      .eq('aprobado', true).eq('activo', true).gt('id', afterId).order('id').limit(500)),
+    getRecentMetricsSafe(),
+  ]);
+
+  const allRatings = resenasList.map((r: any) => Number(r.rating)).filter((n: number) => Number.isFinite(n));
+  const priorMean = computeGlobalPriorMean(allRatings);
+  const nowMs = Date.now();
 
   const typicalRankings = platos.map((p: any) => {
-    const reviews = (allResenas || []).filter((r: any) => r.plato_id === p.id);
-    const count = reviews.length;
-    const avg = count > 0 ? reviews.reduce((sum: number, r: any) => sum + r.rating, 0) / count : (p.promedio_rating ? Number(p.promedio_rating) : 4.0);
+    const reviews = resenasList.filter((r: any) => r.plato_id === p.id);
+    const bayes = computeBayesianRating(reviews.map((r: any) => Number(r.rating)), priorMean);
+    const interactions: InteractionSignal[] = metrics
+      .filter((m: any) => m.plato_id === p.id)
+      .map((m: any) => ({ tipo: m.tipo, created_at: m.created_at }));
+    const trend = computeTrendingScore(reviews, interactions, nowMs);
+
     return {
-      id: p.id, nombre: p.nombre, slug: p.slug, descripcion: p.descripcion,
+      id: p.id,
+      nombre: p.nombre,
+      slug: p.slug,
+      descripcion: p.descripcion,
       precio_referencial: p.precio_referencial ? Number(p.precio_referencial) : null,
       destacado: !!p.destacado,
       provincia: p.provincias ? mapProvincia(p.provincias) : undefined,
-      promedio_rating: avg, total_resenas: count, imagen_url: p.imagen_url, es_especialidad: false,
+      promedio_rating: bayes.avg,
+      bayesian_score: bayes.bayesianScore,
+      total_resenas: bayes.count,
+      imagen_url: p.imagen_url,
+      es_especialidad: false,
+      hot_score: trend.hotScore,
+      recent_views: trend.recentViews,
+      recent_clicks: trend.recentMapClicks,
     };
   });
 
-  const specialtiesMap = new Map<string, { nombre: string; reviews: any[]; lugaresIds: number[] }>();
-  (allResenas || []).filter((r: any) => r.especialidad_nombre).forEach((r: any) => {
-    const name = r.especialidad_nombre!.trim();
-    const key = name.toLowerCase();
-    if (!specialtiesMap.has(key)) specialtiesMap.set(key, { nombre: name, reviews: [], lugaresIds: [] });
-    const item = specialtiesMap.get(key)!;
-    item.reviews.push(r);
-    if (r.lugar_id && !item.lugaresIds.includes(r.lugar_id)) item.lugaresIds.push(r.lugar_id);
-  });
+  // Key specialties per restaurant (lugar_id + lowercase name) so two restaurants never collide
+  const specialtiesMap = new Map<
+    string,
+    {
+      id: number;
+      nombre: string;
+      precio: number | null;
+      imagen_url: string | null;
+      lugar: any;
+      reviews: any[];
+    }
+  >();
 
-  const { data: lugares } = await db().from('lugares').select('*, provincias(*)');
-  (lugares || []).forEach((l: any) => {
+  lugaresList.forEach((l: any) => {
     const espList: Especialidad[] = l.especialidades || [];
-    espList.forEach((esp: Especialidad) => {
-      const key = esp.nombre.toLowerCase();
-      if (!specialtiesMap.has(key)) specialtiesMap.set(key, { nombre: esp.nombre, reviews: [], lugaresIds: [] });
-      const item = specialtiesMap.get(key)!;
-      if (!item.lugaresIds.includes(l.id)) item.lugaresIds.push(l.id);
+    espList.forEach((esp: Especialidad, idx: number) => {
+      const cleanName = esp.nombre?.trim();
+      if (!cleanName) return;
+      const key = `${l.id}::${cleanName.toLowerCase()}`;
+      specialtiesMap.set(key, {
+        id: 100000 + l.id * 100 + idx,
+        nombre: cleanName,
+        precio: esp.precio ? Number(esp.precio) : null,
+        imagen_url: esp.imagen_url || l.imagen_url || null,
+        lugar: l,
+        reviews: [],
+      });
     });
   });
 
-  const specialtyRankings = Array.from(specialtiesMap.values()).map((sp, idx) => {
-    const count = sp.reviews.length;
-    const avg = count > 0 ? sp.reviews.reduce((sum, r) => sum + r.rating, 0) / count : 4.0;
-    let bestLugar: any = null;
-    let maxRating = -1;
-    let customImage: string | null = null;
-    let bestPrecio: number | null = null;
-    sp.lugaresIds.forEach((lId: number) => {
-      const lugar = (lugares || []).find((l: any) => l.id === lId);
-      if (lugar) {
-        const lReviews = (allResenas || []).filter((r: any) => r.lugar_id === lugar.id);
-        const lAvg = lReviews.length > 0 ? lReviews.reduce((sum: number, r: any) => sum + r.rating, 0) / lReviews.length : 4.0;
-        const espObj = (lugar.especialidades || []).find((e: Especialidad) => e.nombre.toLowerCase() === sp.nombre.toLowerCase());
-        if (lAvg > maxRating) {
-          maxRating = lAvg;
-          bestLugar = lugar;
-          customImage = espObj?.imagen_url || lugar.imagen_url;
-          bestPrecio = espObj?.precio ? Number(espObj.precio) : null;
-        }
-      }
+  resenasList
+    .filter((r: any) => r.especialidad_nombre && r.lugar_id)
+    .forEach((r: any) => {
+      const cleanName = String(r.especialidad_nombre).trim();
+      if (!cleanName) return;
+      const key = `${r.lugar_id}::${cleanName.toLowerCase()}`;
+      specialtiesMap.get(key)?.reviews.push(r);
     });
+
+  const specialtyRankings = Array.from(specialtiesMap.values()).map((sp) => {
+    const bayes = computeBayesianRating(sp.reviews.map((r: any) => Number(r.rating)), priorMean);
+    const espLower = sp.nombre.toLowerCase();
+    const interactions: InteractionSignal[] = [
+      ...metrics
+        .filter(
+          (m: any) =>
+            m.lugar_id === sp.lugar.id &&
+            m.especialidad_nombre &&
+            String(m.especialidad_nombre).trim().toLowerCase() === espLower
+        )
+        .map((m: any) => ({ tipo: m.tipo, created_at: m.created_at })),
+      ...metrics
+        .filter((m: any) => m.lugar_id === sp.lugar.id && m.entidad_tipo === 'lugar' && m.tipo === 'map_click')
+        .map((m: any) => ({ tipo: 'view' as const, created_at: m.created_at })),
+    ];
+    const trend = computeTrendingScore(sp.reviews, interactions, nowMs);
+
     return {
-      id: 10000 + idx, nombre: sp.nombre,
-      slug: sp.nombre.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
-      descripcion: `Especialidad de la casa, destacada en: ${bestLugar ? bestLugar.nombre : "Varios locales"}.`,
-      precio_referencial: bestPrecio,
-      provincia: bestLugar?.provincias ? mapProvincia(bestLugar.provincias) : undefined,
-      promedio_rating: avg, total_resenas: count, imagen_url: customImage || "/images/placeholder-plate.svg",
-      es_especialidad: true, lugar_slug: bestLugar ? bestLugar.slug : null,
+      id: sp.id,
+      nombre: sp.nombre,
+      slug: sp.nombre.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, ''),
+      descripcion: `Especialidad de la casa en ${sp.lugar.nombre}.`,
+      precio_referencial: sp.precio,
+      destacado: false,
+      provincia: sp.lugar?.provincias ? mapProvincia(sp.lugar.provincias) : undefined,
+      promedio_rating: bayes.avg,
+      bayesian_score: bayes.bayesianScore,
+      total_resenas: bayes.count,
+      imagen_url: sp.imagen_url || "/images/placeholder-plate.svg",
+      es_especialidad: true,
+      lugar_slug: sp.lugar.slug,
+      lugar_nombre: sp.lugar.nombre,
+      hot_score: trend.hotScore,
+      recent_views: trend.recentViews,
+      recent_clicks: trend.recentMapClicks,
     };
   });
 
-  return [...typicalRankings, ...specialtyRankings].sort((a: any, b: any) => {
-    const rA = a.promedio_rating ?? 0;
-    const rB = b.promedio_rating ?? 0;
-    if (rB !== rA) return rB - rA;
-    return b.total_resenas - a.total_resenas;
-  });
+  return [...typicalRankings, ...specialtyRankings];
+}
+
+export async function getRankingGlobal(): Promise<any[]> {
+  const items = await buildRankingDataset();
+  return sortHistoricRanking(items);
+}
+
+export async function getEspecialidadesDestacadas(limit = 6): Promise<any[]> {
+  const items = await buildRankingDataset();
+  const specialties = items.filter((item) => item.es_especialidad);
+  return sortTrendingRanking(specialties).slice(0, limit);
 }
 
 export async function getChatbotContext(lat?: number, lng?: number, budget?: number): Promise<string> {
@@ -315,6 +473,7 @@ export interface Solicitud {
   id: number; nombre: string; direccion: string; telefono: string;
   nombre_propietario: string; email_propietario: string | null;
   provincia: string; lat: number; lng: number;
+  google_maps_url?: string | null;
   platos_que_sirve: string; especialidades: string | null;
   fecha: string; status: "pendiente" | "aprobado" | "rechazado";
 }
@@ -323,64 +482,78 @@ export async function getSolicitudes(): Promise<Solicitud[]> {
   const { data, error } = await db().from('solicitudes').select('*').order('fecha', { ascending: false });
   if (error) throw error;
   return (data || []).map((r: any) => ({
-    ...r, lat: Number(r.lat), lng: Number(r.lng),
+    ...r,
+    lat: Number(r.lat),
+    lng: Number(r.lng),
+    google_maps_url: r.google_maps_url ?? null,
   }));
 }
 
 export async function createSolicitud(data: Omit<Solicitud, "id" | "fecha" | "status">): Promise<Solicitud> {
-  const { data: newSol, error } = await db().from('solicitudes').insert({
-    ...data, status: 'pendiente', fecha: new Date().toISOString().split('T')[0],
-  }).select().single();
-  if (error) throw error;
-  return { ...newSol, lat: Number(newSol.lat), lng: Number(newSol.lng) };
+  const payload = {
+    ...data,
+    status: 'pendiente',
+    fecha: new Date().toISOString().split('T')[0],
+  };
+  let { data: newSol, error } = await db().from('solicitudes').insert(payload).select().single();
+  if (error && isMissingColumnOrTableError(error) && 'google_maps_url' in payload) {
+    const { google_maps_url: _omit, ...fallbackPayload } = payload;
+    const retry = await db().from('solicitudes').insert(fallbackPayload).select().single();
+    newSol = retry.data;
+    error = retry.error;
+  }
+  if (error || !newSol) throw error || new Error("No se pudo crear la solicitud");
+  return { ...newSol, lat: Number(newSol.lat), lng: Number(newSol.lng), google_maps_url: newSol.google_maps_url ?? null };
 }
 
 export async function updateSolicitudStatus(id: number, status: "aprobado" | "rechazado"): Promise<boolean> {
-  const { error } = await db().from('solicitudes').update({ status }).eq('id', id);
-  if (error) throw error;
-
-  if (status === "aprobado") {
-    const { data: sol } = await db().from('solicitudes').select('*').eq('id', id).single();
-    if (sol) {
-      const slug = sol.nombre.toLowerCase()
-        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
-
-      const { data: provincias } = await db().from('provincias').select('*');
-      const prov = provincias?.find((p: any) => p.nombre.toLowerCase() === sol.provincia.toLowerCase()) || provincias?.[0];
-
-      const especialidadesList = sol.especialidades
-        ? sol.especialidades.split(",").map((esp: string, i: number) => ({
-            id: 50000 + i + Math.floor(Math.random() * 1000),
-            nombre: esp.trim(), precio: 25.0, imagen_url: null, total_resenas: 0, promedio_rating: null,
-          }))
-        : [];
-
-      const { data: newLugar } = await db().from('lugares').insert({
-        provincia_id: prov?.id || 1, nombre: sol.nombre, slug, direccion: sol.direccion,
-        telefono: sol.telefono, lat: Number(sol.lat), lng: Number(sol.lng),
-        activo: true, aprobado: true, contacto_propietario: sol.nombre_propietario,
-        nombre_propietario: sol.nombre_propietario, email_propietario: sol.email_propietario,
-        especialidades: especialidadesList,
-      }).select().single();
-      if (!newLugar) return true;
-
-      const { data: platos } = await db().from('platos').select('*');
-      const platosList = sol.platos_que_sirve?.split(",").map((p: string) => p.trim().toLowerCase()) || [];
-      for (const platoName of platosList) {
-        const plato = platos?.find((p: any) =>
-          p.nombre.toLowerCase().includes(platoName) || platoName.includes(p.nombre.toLowerCase())
-        );
-        if (plato) {
-          await db().from('plato_lugar').insert({
-            plato_id: plato.id, lugar_id: newLugar.id,
-            precio_aproximado: plato.precio_referencial, especialidad: false,
-          });
-        }
-      }
-    }
+  if (status === "rechazado") {
+    const { data: rejected, error } = await db().from('solicitudes')
+      .update({ status }).eq('id', id).eq('status', 'pendiente').select('id').maybeSingle();
+    if (error) throw error;
+    return Boolean(rejected);
   }
-  return true;
+
+  const { data: solicitud, error } = await db().from('solicitudes').select('*').eq('id', id).maybeSingle();
+  if (error) throw error;
+  if (!solicitud || solicitud.status === 'rechazado') return false;
+  if (solicitud.status === 'aprobado') return true;
+
+  const baseSlug = solicitud.nombre.toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
+  const slug = await uniqueSlug('lugares', baseSlug);
+  const [provincias, platos] = await Promise.all([
+    db().from('provincias').select('id, nombre'),
+    db().from('platos').select('id, nombre'),
+  ]);
+  if (provincias.error) throw provincias.error;
+  if (platos.error) throw platos.error;
+
+  const provincia = provincias.data.find((p) => p.nombre.toLowerCase() === solicitud.provincia.toLowerCase()) ?? provincias.data[0];
+  if (!provincia) throw new Error('Provincia no encontrada');
+  const nombresEspecialidades: string[] = solicitud.especialidades?.split(',').map((nombre: string) => nombre.trim()).filter(Boolean) ?? [];
+  const especialidades = nombresEspecialidades.map((nombre, i) => ({
+    id: 50000 + i, nombre, precio: 25.0, imagen_url: null, total_resenas: 0, promedio_rating: null,
+  }));
+  const nombresPlatos: string[] = solicitud.platos_que_sirve?.split(',').map((nombre: string) => nombre.trim().toLowerCase()).filter(Boolean) ?? [];
+  const platoIds = nombresPlatos.flatMap((nombre) => {
+    const plato = platos.data.find((p) => p.nombre.toLowerCase().includes(nombre) || nombre.includes(p.nombre.toLowerCase()));
+    return plato ? [plato.id] : [];
+  });
+
+  const { data: approved, error: approvalError } = await db().rpc('approve_lugar_solicitud', {
+    target_solicitud: id,
+    new_lugar: {
+      provincia_id: provincia.id, nombre: solicitud.nombre, slug, direccion: solicitud.direccion,
+      telefono: solicitud.telefono, lat: solicitud.lat, lng: solicitud.lng, google_maps_url: solicitud.google_maps_url,
+      contacto_propietario: solicitud.nombre_propietario, nombre_propietario: solicitud.nombre_propietario,
+      email_propietario: solicitud.email_propietario, especialidades,
+    },
+    target_platos: [...new Set(platoIds)],
+  });
+  if (approvalError) throw approvalError;
+  return Boolean(approved);
 }
 
 export async function getReviewsAdmin(): Promise<Resena[]> {
@@ -485,11 +658,41 @@ export async function getLugarByOwnerEmail(email: string): Promise<Lugar | null>
 
 export async function updateLugarDetails(
   lugarId: number,
-  data: { telefono: string; direccion: string; descripcion: string; imagen_url?: string }
+  data: {
+    telefono: string;
+    direccion: string;
+    descripcion: string;
+    imagen_url?: string | null;
+    lat?: number;
+    lng?: number;
+    google_maps_url?: string | null;
+    provincia_slug?: string | null;
+  }
 ): Promise<boolean> {
-  const update: any = { telefono: data.telefono, direccion: data.direccion, descripcion: data.descripcion };
-  if (data.imagen_url) update.imagen_url = data.imagen_url;
-  const { error } = await db().from('lugares').update(update).eq('id', lugarId);
+  const update: Record<string, unknown> = {
+    telefono: data.telefono,
+    direccion: data.direccion,
+    descripcion: data.descripcion,
+  };
+  if (data.imagen_url !== undefined) update.imagen_url = data.imagen_url || null;
+  if (data.lat !== undefined) update.lat = data.lat;
+  if (data.lng !== undefined) update.lng = data.lng;
+  if (data.google_maps_url !== undefined) update.google_maps_url = data.google_maps_url || null;
+
+  if (data.provincia_slug) {
+    const provId = await provinciaIdBySlug(data.provincia_slug);
+    if (provId) update.provincia_id = provId;
+  } else if (data.lat !== undefined && data.lng !== undefined) {
+    const detected = await getProvinciaPorCoordenadas(data.lat, data.lng);
+    if (detected) update.provincia_id = detected.id;
+  }
+
+  let { error } = await db().from('lugares').update(update).eq('id', lugarId);
+  if (error && isMissingColumnOrTableError(error) && 'google_maps_url' in update) {
+    const { google_maps_url: _omit, ...fallback } = update;
+    const retry = await db().from('lugares').update(fallback).eq('id', lugarId);
+    error = retry.error;
+  }
   if (error) throw error;
   return true;
 }
@@ -502,20 +705,22 @@ export async function updateLugarOwnerEmail(lugarId: number, email: string): Pro
 
 export async function updatePlatoLugarPivot(
   lugarId: number, platoId: number,
-  data: { precio_aproximado: number; imagen_url?: string }
+  data: { precio_aproximado: number | null; imagen_url?: string | null; especialidad?: boolean }
 ): Promise<boolean> {
   const { data: existing } = await db().from('plato_lugar')
     .select('id').eq('lugar_id', lugarId).eq('plato_id', platoId).single();
 
   if (existing) {
-    const update: any = { precio_aproximado: data.precio_aproximado };
-    if (data.imagen_url !== undefined) update.imagen_url = data.imagen_url;
+    const update: Record<string, unknown> = { precio_aproximado: data.precio_aproximado };
+    if (data.imagen_url !== undefined) update.imagen_url = data.imagen_url || null;
+    if (data.especialidad !== undefined) update.especialidad = data.especialidad;
     const { error } = await db().from('plato_lugar').update(update).eq('id', existing.id);
     if (error) throw error;
   } else {
     const { error } = await db().from('plato_lugar').insert({
       lugar_id: lugarId, plato_id: platoId,
-      precio_aproximado: data.precio_aproximado, especialidad: false,
+      precio_aproximado: data.precio_aproximado,
+      especialidad: data.especialidad ?? false,
       imagen_url: data.imagen_url || null,
     });
     if (error) throw error;
@@ -523,9 +728,15 @@ export async function updatePlatoLugarPivot(
   return true;
 }
 
+export async function removePlatoLugarPivot(lugarId: number, platoId: number): Promise<boolean> {
+  const { error } = await db().from('plato_lugar').delete().eq('lugar_id', lugarId).eq('plato_id', platoId);
+  if (error) throw error;
+  return true;
+}
+
 export async function addSpecialty(
   lugarId: number,
-  dataItem: { nombre: string; precio: number; imagen_url?: string }
+  dataItem: { nombre: string; precio: number; imagen_url?: string | null }
 ): Promise<boolean> {
   const { data: lugar } = await db().from('lugares').select('especialidades').eq('id', lugarId).single();
   if (!lugar) return false;
@@ -542,6 +753,23 @@ export async function addSpecialty(
   return true;
 }
 
+export async function updateSpecialty(
+  lugarId: number,
+  specialtyId: number,
+  dataItem: { nombre: string; precio: number; imagen_url?: string | null }
+): Promise<boolean> {
+  const { data: updated, error } = await db().rpc('update_lugar_specialty', {
+    target_lugar: lugarId,
+    target_specialty: specialtyId,
+    new_name: dataItem.nombre,
+    new_price: dataItem.precio,
+    new_image: dataItem.imagen_url || null,
+    replace_image: dataItem.imagen_url !== undefined,
+  });
+  if (error) throw error;
+  return Boolean(updated);
+}
+
 export async function deleteSpecialty(lugarId: number, specialtyId: number): Promise<boolean> {
   const { data: lugar } = await db().from('lugares').select('especialidades').eq('id', lugarId).single();
   if (!lugar) return false;
@@ -553,96 +781,8 @@ export async function deleteSpecialty(lugarId: number, specialtyId: number): Pro
 }
 
 export async function getTrendingGlobal(): Promise<any[]> {
-  const { data: platos } = await db().from('platos').select('*, provincias(*)').eq('activo', true);
-  if (!platos) return [];
-
-  const { data: allResenas } = await db().from('resenas').select('*').eq('is_approved', true);
-  const referenceDate = new Date("2026-06-24T12:00:00Z");
-
-  const calculateHotScore = (reviews: any[]) => {
-    let score = 0;
-    reviews.forEach((r: any) => {
-      if (!r.fecha_visita) return;
-      const diffMs = referenceDate.getTime() - new Date(r.fecha_visita).getTime();
-      const diffDays = diffMs / (1000 * 60 * 60 * 24);
-      if (diffDays < 0 || diffDays > 45) return;
-      const weight = diffDays <= 15 ? 1.0 : 0.3;
-      score += r.rating * weight;
-    });
-    return score;
-  };
-
-  const typicalRankings = platos.map((p: any) => {
-    const reviews = (allResenas || []).filter((r: any) => r.plato_id === p.id);
-    const count = reviews.length;
-    const avg = count > 0 ? reviews.reduce((sum: number, r: any) => sum + r.rating, 0) / count : (p.promedio_rating ? Number(p.promedio_rating) : 4.0);
-    const hotScore = calculateHotScore(reviews);
-    return {
-      id: p.id, nombre: p.nombre, slug: p.slug, descripcion: p.descripcion,
-      precio_referencial: p.precio_referencial ? Number(p.precio_referencial) : null,
-      destacado: !!p.destacado,
-      provincia: p.provincias ? mapProvincia(p.provincias) : undefined,
-      promedio_rating: avg, total_resenas: count, imagen_url: p.imagen_url,
-      es_especialidad: false, hot_score: hotScore,
-    };
-  });
-
-  const specialtiesMap = new Map<string, { nombre: string; reviews: any[]; lugaresIds: number[] }>();
-  (allResenas || []).filter((r: any) => r.especialidad_nombre).forEach((r: any) => {
-    const name = r.especialidad_nombre!.trim();
-    const key = name.toLowerCase();
-    if (!specialtiesMap.has(key)) specialtiesMap.set(key, { nombre: name, reviews: [], lugaresIds: [] });
-    const item = specialtiesMap.get(key)!;
-    item.reviews.push(r);
-    if (r.lugar_id && !item.lugaresIds.includes(r.lugar_id)) item.lugaresIds.push(r.lugar_id);
-  });
-
-  const { data: lugares } = await db().from('lugares').select('*, provincias(*)');
-  (lugares || []).forEach((l: any) => {
-    (l.especialidades || []).forEach((esp: Especialidad) => {
-      const key = esp.nombre.toLowerCase();
-      if (!specialtiesMap.has(key)) specialtiesMap.set(key, { nombre: esp.nombre, reviews: [], lugaresIds: [] });
-      const item = specialtiesMap.get(key)!;
-      if (!item.lugaresIds.includes(l.id)) item.lugaresIds.push(l.id);
-    });
-  });
-
-  const specialtyRankings = Array.from(specialtiesMap.values()).map((sp, idx) => {
-    const count = sp.reviews.length;
-    const avg = count > 0 ? sp.reviews.reduce((sum, r) => sum + r.rating, 0) / count : 4.0;
-    const hotScore = calculateHotScore(sp.reviews);
-    let bestLugar: any = null;
-    let maxRating = -1;
-    let customImage: string | null = null;
-    let bestPrecio: number | null = null;
-    sp.lugaresIds.forEach((lId: number) => {
-      const lugar = (lugares || []).find((l: any) => l.id === lId);
-      if (lugar) {
-        const lReviews = (allResenas || []).filter((r: any) => r.lugar_id === lugar.id);
-        const lAvg = lReviews.length > 0 ? lReviews.reduce((sum: number, r: any) => sum + r.rating, 0) / lReviews.length : 4.0;
-        const espObj = (lugar.especialidades || []).find((e: Especialidad) => e.nombre.toLowerCase() === sp.nombre.toLowerCase());
-        if (lAvg > maxRating) {
-          maxRating = lAvg;
-          bestLugar = lugar;
-          customImage = espObj?.imagen_url || lugar.imagen_url;
-          bestPrecio = espObj?.precio ? Number(espObj.precio) : null;
-        }
-      }
-    });
-    return {
-      id: 10000 + idx, nombre: sp.nombre,
-      slug: sp.nombre.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
-      descripcion: `Especialidad de la casa, destacada en: ${bestLugar ? bestLugar.nombre : "Varios locales"}.`,
-      precio_referencial: bestPrecio,
-      provincia: bestLugar?.provincias ? mapProvincia(bestLugar.provincias) : undefined,
-      promedio_rating: avg, total_resenas: count,
-      imagen_url: customImage || "/images/placeholder-plate.svg",
-      es_especialidad: true, lugar_slug: bestLugar ? bestLugar.slug : null,
-      hot_score: hotScore,
-    };
-  });
-
-  return [...typicalRankings, ...specialtyRankings].sort((a: any, b: any) => b.hot_score - a.hot_score);
+  const items = await buildRankingDataset();
+  return sortTrendingRanking(items);
 }
 
 // =============================================
@@ -654,6 +794,9 @@ export interface AdminPlatoRow {
   nombre: string;
   slug: string;
   provincia_slug: string;
+  descripcion: string;
+  historia: string | null;
+  ingredientes: string | null;
   precio_referencial: number | null;
   destacado: boolean;
   activo: boolean;
@@ -667,11 +810,16 @@ export interface AdminLugarRow {
   provincia_slug: string;
   direccion: string | null;
   telefono: string | null;
+  descripcion: string | null;
+  email_propietario: string | null;
+  nombre_propietario: string | null;
   lat: number;
   lng: number;
+  google_maps_url: string | null;
   activo: boolean;
   aprobado: boolean;
   imagen_url: string | null;
+  plato_ids: number[];
 }
 
 async function uniqueSlug(table: "platos" | "lugares", base: string, excludeId?: number): Promise<string> {
@@ -704,6 +852,9 @@ export async function getPlatosAdmin(): Promise<AdminPlatoRow[]> {
     nombre: r.nombre,
     slug: r.slug,
     provincia_slug: r.provincias?.slug ?? "",
+    descripcion: r.descripcion ?? "",
+    historia: r.historia ?? null,
+    ingredientes: r.ingredientes ?? null,
     precio_referencial: r.precio_referencial != null ? Number(r.precio_referencial) : null,
     destacado: !!r.destacado,
     activo: r.activo !== false,
@@ -719,6 +870,8 @@ export async function createPlatoAdmin(input: {
   activo?: boolean;
   imagen_url?: string | null;
   descripcion?: string;
+  historia?: string | null;
+  ingredientes?: string | null;
 }): Promise<AdminPlatoRow> {
   const provinciaId = await provinciaIdBySlug(input.provincia_slug);
   if (!provinciaId) throw new Error("Provincia no encontrada");
@@ -739,6 +892,8 @@ export async function createPlatoAdmin(input: {
       nombre: input.nombre,
       slug,
       descripcion: input.descripcion ?? "",
+      historia: input.historia ?? null,
+      ingredientes: input.ingredientes ?? null,
       precio_referencial: input.precio_referencial ?? null,
       destacado: input.destacado ?? false,
       activo: input.activo ?? true,
@@ -753,6 +908,9 @@ export async function createPlatoAdmin(input: {
     nombre: data.nombre,
     slug: data.slug,
     provincia_slug: data.provincias?.slug ?? "",
+    descripcion: data.descripcion ?? "",
+    historia: data.historia ?? null,
+    ingredientes: data.ingredientes ?? null,
     precio_referencial: data.precio_referencial != null ? Number(data.precio_referencial) : null,
     destacado: !!data.destacado,
     activo: data.activo !== false,
@@ -765,6 +923,9 @@ export async function updatePlatoAdmin(
   patch: {
     nombre?: string;
     provincia_slug?: string;
+    descripcion?: string;
+    historia?: string | null;
+    ingredientes?: string | null;
     precio_referencial?: number | null;
     destacado?: boolean;
     activo?: boolean;
@@ -773,6 +934,9 @@ export async function updatePlatoAdmin(
 ): Promise<boolean> {
   const update: Record<string, unknown> = {};
   if (patch.nombre !== undefined) update.nombre = patch.nombre;
+  if (patch.descripcion !== undefined) update.descripcion = patch.descripcion;
+  if (patch.historia !== undefined) update.historia = patch.historia;
+  if (patch.ingredientes !== undefined) update.ingredientes = patch.ingredientes;
   if (patch.precio_referencial !== undefined) update.precio_referencial = patch.precio_referencial;
   if (patch.destacado !== undefined) update.destacado = patch.destacado;
   if (patch.activo !== undefined) update.activo = patch.activo;
@@ -795,12 +959,28 @@ export async function deletePlatoAdmin(id: number): Promise<boolean> {
   return true;
 }
 
-export async function getLugaresAdminList(): Promise<AdminLugarRow[]> {
-  const { data, error } = await db()
-    .from("lugares")
-    .select("*, provincias(slug)")
-    .order("nombre");
+export async function setLugarPlatosAdmin(lugarId: number, platoIds: number[]): Promise<void> {
+  const { error } = await db().rpc('replace_lugar_platos', {
+    target_lugar: lugarId,
+    target_platos: [...new Set(platoIds)],
+  });
   if (error) throw error;
+}
+
+export async function getLugaresAdminList(): Promise<AdminLugarRow[]> {
+  const [{ data, error }, { data: pivots }] = await Promise.all([
+    db().from("lugares").select("*, provincias(slug)").order("nombre"),
+    db().from("plato_lugar").select("lugar_id, plato_id"),
+  ]);
+  if (error) throw error;
+
+  const platosByLugar = new Map<number, number[]>();
+  (pivots || []).forEach((pv: any) => {
+    const lid = Number(pv.lugar_id);
+    if (!platosByLugar.has(lid)) platosByLugar.set(lid, []);
+    platosByLugar.get(lid)!.push(Number(pv.plato_id));
+  });
+
   return (data || []).map((r: any) => ({
     id: r.id,
     nombre: r.nombre,
@@ -808,11 +988,16 @@ export async function getLugaresAdminList(): Promise<AdminLugarRow[]> {
     provincia_slug: r.provincias?.slug ?? "",
     direccion: r.direccion,
     telefono: r.telefono,
+    descripcion: r.descripcion ?? null,
+    email_propietario: r.email_propietario ?? null,
+    nombre_propietario: r.nombre_propietario ?? null,
     lat: Number(r.lat),
     lng: Number(r.lng),
+    google_maps_url: r.google_maps_url ?? null,
     activo: r.activo !== false,
     aprobado: !!r.aprobado,
     imagen_url: r.imagen_url ?? null,
+    plato_ids: platosByLugar.get(Number(r.id)) ?? [],
   }));
 }
 
@@ -821,11 +1006,16 @@ export async function createLugarAdmin(input: {
   provincia_slug: string;
   direccion?: string | null;
   telefono?: string | null;
+  descripcion?: string | null;
+  email_propietario?: string | null;
+  nombre_propietario?: string | null;
   lat: number;
   lng: number;
+  google_maps_url?: string | null;
   activo?: boolean;
   aprobado?: boolean;
   imagen_url?: string | null;
+  plato_ids?: number[];
 }): Promise<AdminLugarRow> {
   const provinciaId = await provinciaIdBySlug(input.provincia_slug);
   if (!provinciaId) throw new Error("Provincia no encontrada");
@@ -839,23 +1029,39 @@ export async function createLugarAdmin(input: {
     .replace(/(^-|-$)/g, "");
   const slug = await uniqueSlug("lugares", baseSlug);
 
-  const { data, error } = await db()
+  const insertPayload: Record<string, unknown> = {
+    provincia_id: provinciaId,
+    nombre: input.nombre,
+    slug,
+    direccion: input.direccion ?? null,
+    telefono: input.telefono ?? null,
+    descripcion: input.descripcion ?? null,
+    email_propietario: input.email_propietario ?? null,
+    nombre_propietario: input.nombre_propietario ?? null,
+    lat: input.lat,
+    lng: input.lng,
+    google_maps_url: input.google_maps_url ?? null,
+    activo: input.activo ?? true,
+    aprobado: input.aprobado ?? true,
+    imagen_url: input.imagen_url ?? null,
+  };
+
+  let { data, error } = await db()
     .from("lugares")
-    .insert({
-      provincia_id: provinciaId,
-      nombre: input.nombre,
-      slug,
-      direccion: input.direccion ?? null,
-      telefono: input.telefono ?? null,
-      lat: input.lat,
-      lng: input.lng,
-      activo: input.activo ?? true,
-      aprobado: input.aprobado ?? true,
-      imagen_url: input.imagen_url ?? null,
-    })
+    .insert(insertPayload)
     .select("*, provincias(slug)")
     .single();
+  if (error && isMissingColumnOrTableError(error) && "google_maps_url" in insertPayload) {
+    const { google_maps_url: _omit, ...fallback } = insertPayload;
+    const retry = await db().from("lugares").insert(fallback).select("*, provincias(slug)").single();
+    data = retry.data;
+    error = retry.error;
+  }
   if (error) throw error;
+
+  if (Array.isArray(input.plato_ids) && input.plato_ids.length > 0) {
+    await setLugarPlatosAdmin(data.id, input.plato_ids);
+  }
 
   return {
     id: data.id,
@@ -864,11 +1070,16 @@ export async function createLugarAdmin(input: {
     provincia_slug: data.provincias?.slug ?? "",
     direccion: data.direccion,
     telefono: data.telefono,
+    descripcion: data.descripcion ?? null,
+    email_propietario: data.email_propietario ?? null,
+    nombre_propietario: data.nombre_propietario ?? null,
     lat: Number(data.lat),
     lng: Number(data.lng),
+    google_maps_url: data.google_maps_url ?? null,
     activo: data.activo !== false,
     aprobado: !!data.aprobado,
     imagen_url: data.imagen_url ?? null,
+    plato_ids: input.plato_ids ?? [],
   };
 }
 
@@ -879,19 +1090,28 @@ export async function updateLugarAdmin(
     provincia_slug?: string;
     direccion?: string | null;
     telefono?: string | null;
+    descripcion?: string | null;
+    email_propietario?: string | null;
+    nombre_propietario?: string | null;
     lat?: number;
     lng?: number;
+    google_maps_url?: string | null;
     activo?: boolean;
     aprobado?: boolean;
     imagen_url?: string | null;
+    plato_ids?: number[];
   }
 ): Promise<boolean> {
   const update: Record<string, unknown> = {};
   if (patch.nombre !== undefined) update.nombre = patch.nombre;
   if (patch.direccion !== undefined) update.direccion = patch.direccion;
   if (patch.telefono !== undefined) update.telefono = patch.telefono;
+  if (patch.descripcion !== undefined) update.descripcion = patch.descripcion;
+  if (patch.email_propietario !== undefined) update.email_propietario = patch.email_propietario;
+  if (patch.nombre_propietario !== undefined) update.nombre_propietario = patch.nombre_propietario;
   if (patch.lat !== undefined) update.lat = patch.lat;
   if (patch.lng !== undefined) update.lng = patch.lng;
+  if (patch.google_maps_url !== undefined) update.google_maps_url = patch.google_maps_url;
   if (patch.activo !== undefined) update.activo = patch.activo;
   if (patch.aprobado !== undefined) update.aprobado = patch.aprobado;
   if (patch.imagen_url !== undefined) update.imagen_url = patch.imagen_url;
@@ -900,10 +1120,20 @@ export async function updateLugarAdmin(
     if (!provinciaId) throw new Error("Provincia no encontrada");
     update.provincia_id = provinciaId;
   }
-  if (Object.keys(update).length === 0) return true;
 
-  const { error } = await db().from("lugares").update(update).eq("id", id);
-  if (error) throw error;
+  if (Object.keys(update).length > 0) {
+    let { error } = await db().from("lugares").update(update).eq("id", id);
+    if (error && isMissingColumnOrTableError(error) && "google_maps_url" in update) {
+      const { google_maps_url: _omit, ...fallback } = update;
+      const retry = await db().from("lugares").update(fallback).eq("id", id);
+      error = retry.error;
+    }
+    if (error) throw error;
+  }
+
+  if (Array.isArray(patch.plato_ids)) {
+    await setLugarPlatosAdmin(id, patch.plato_ids);
+  }
   return true;
 }
 
@@ -937,12 +1167,14 @@ export async function createResenaBySlug(input: {
   guestName?: string | null;
   platoSlug?: string;
   lugarSlug?: string;
+  especialidadNombre?: string | null;
   rating: number;
   titulo: string | null;
   comentario: string;
-}): Promise<{ id: number; authorName: string } | null> {
+}): Promise<{ id: number; authorName: string; especialidadNombre: string | null } | null> {
   let platoId: number | null = null;
   let lugarId: number | null = null;
+  let resolvedSpecialty: string | null = null;
 
   if (input.platoSlug) {
     const { data: plato } = await db()
@@ -957,12 +1189,22 @@ export async function createResenaBySlug(input: {
   if (input.lugarSlug) {
     const { data: lugar } = await db()
       .from("lugares")
-      .select("id")
+      .select("id, especialidades")
       .eq("slug", input.lugarSlug)
       .eq("aprobado", true)
       .eq("activo", true)
       .single();
-    if (lugar) lugarId = lugar.id;
+    if (lugar) {
+      lugarId = lugar.id;
+      if (input.especialidadNombre) {
+        const cleanTarget = input.especialidadNombre.trim().toLowerCase();
+        const match = (lugar.especialidades || []).find(
+          (e: Especialidad) => e.nombre?.trim().toLowerCase() === cleanTarget
+        );
+        if (!match) return null;
+        resolvedSpecialty = match.nombre.trim();
+      }
+    }
   }
 
   if (!platoId && !lugarId) return null;
@@ -979,6 +1221,7 @@ export async function createResenaBySlug(input: {
       user_id: resolvedUserId,
       plato_id: platoId,
       lugar_id: lugarId,
+      especialidad_nombre: resolvedSpecialty,
       rating: input.rating,
       titulo: effectiveTitle,
       comentario: input.comentario,
@@ -995,7 +1238,11 @@ export async function createResenaBySlug(input: {
     await recalculatePlatoRating(platoId);
   }
 
-  return { id: data.id, authorName: cleanGuest || "Visitante" };
+  return {
+    id: data.id,
+    authorName: cleanGuest || "Visitante",
+    especialidadNombre: resolvedSpecialty,
+  };
 }
 
 export interface FullChatbotContextResult {
@@ -1108,7 +1355,9 @@ export async function getFullChatbotContext(options: {
   // 3. Top Ranking
   const topRankingLines = (ranking || []).slice(0, 8).map((r: any, idx: number) => {
     const url = r.es_especialidad && r.lugar_slug ? `/negocio/${r.lugar_slug}` : `/plato/${r.slug}`;
-    return `${idx + 1}. ${r.nombre} | ★${Number(r.promedio_rating || 0).toFixed(1)} (${r.total_resenas} reseñas) | ${r.precio_referencial ? `${r.precio_referencial} Bs` : "Consultar"} | ruta: ${url}`;
+    const ratingStr = r.promedio_rating != null ? `★${Number(r.promedio_rating).toFixed(1)}` : "Sin reseñas";
+    const placeStr = r.es_especialidad && r.lugar_nombre ? ` (${r.lugar_nombre})` : "";
+    return `${idx + 1}. ${r.nombre}${placeStr} | ${ratingStr} (${r.total_resenas} reseñas) | ${r.precio_referencial ? `${r.precio_referencial} Bs` : "Consultar"} | ruta: ${url}`;
   });
   if (topRankingLines.length > 0) {
     sections.push(`[RANKING REAL DE PLATOS (ORDENADO DE MEJOR A MENOR)]\n${topRankingLines.join("\n")}`);

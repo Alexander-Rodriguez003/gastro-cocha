@@ -12,6 +12,9 @@ export async function POST(request: NextRequest) {
 
     const platoSlug = typeof body.plato_slug === "string" ? body.plato_slug.trim() : undefined;
     const lugarSlug = typeof body.lugar_slug === "string" ? body.lugar_slug.trim() : undefined;
+    const especialidadNombre = lugarSlug
+      ? sanitizeOptionalText(body.especialidad_nombre ?? "", 150)
+      : null;
     const comentario = sanitizeText(body.comentario ?? "", 600);
     const titulo = sanitizeOptionalText(body.titulo ?? "", 150);
     const guestNameRaw = sanitizeName(body.author_name ?? "", 60);
@@ -32,7 +35,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Filtro determinista sin IA contra lenguaje ofensivo / insultos
-    const moderation = checkOffensiveContent(guestNameRaw, titulo, comentario);
+    const moderation = checkOffensiveContent(guestNameRaw, titulo, comentario, especialidadNombre);
     if (moderation.isOffensive) {
       return NextResponse.json(
         { error: OFFENSIVE_REVIEW_WARNING, offensive: true },
@@ -45,6 +48,7 @@ export async function POST(request: NextRequest) {
       guestName: !session ? (guestNameRaw || "Visitante") : null,
       platoSlug,
       lugarSlug,
+      especialidadNombre,
       rating,
       titulo: titulo || null,
       comentario,
@@ -71,6 +75,7 @@ export async function POST(request: NextRequest) {
         comentario,
         fecha_visita: new Date().toISOString().split("T")[0],
         is_approved: true,
+        especialidad_nombre: created.especialidadNombre,
         user: { id: session?.id ?? 0, name: authorDisplay },
       },
       message: "Tu reseña ha sido publicada.",

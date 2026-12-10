@@ -39,7 +39,10 @@ export async function POST(request: NextRequest) {
       });
 
     if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 });
+      const msg = error.message?.toLowerCase().includes("bucket")
+        ? "No se encontró el bucket 'gastro-images' en Supabase Storage. Créalo como público o usa una URL externa."
+        : error.message;
+      return NextResponse.json({ error: msg }, { status: 500 });
     }
 
     const { data: urlData } = supabase.storage

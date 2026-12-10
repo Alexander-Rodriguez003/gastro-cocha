@@ -11,6 +11,7 @@ export function PlatoCard({ plato }: { plato: Plato }) {
 
   const isEspecialidad = Boolean((plato as Plato & { es_especialidad?: boolean }).es_especialidad);
   const lugarSlug = (plato as Plato & { lugar_slug?: string | null }).lugar_slug;
+  const lugarNombre = (plato as Plato & { lugar_nombre?: string | null }).lugar_nombre;
 
   const linkHref = isEspecialidad && lugarSlug ? `/negocio/${lugarSlug}` : `/plato/${plato.slug}`;
 
@@ -75,13 +76,18 @@ export function PlatoCard({ plato }: { plato: Plato }) {
               fontFamily: "var(--font-serif)",
               fontWeight: 700,
               fontSize: "1.125rem",
-              marginBottom: "0.4rem",
+              marginBottom: isEspecialidad && lugarNombre ? "0.2rem" : "0.4rem",
               color: "var(--color-ink)",
               lineHeight: 1.25,
             }}
           >
             {plato.nombre}
           </h3>
+          {isEspecialidad && lugarNombre && (
+            <div style={{ fontSize: "0.76rem", fontWeight: 600, color: "var(--color-forest)", marginBottom: "0.4rem" }}>
+              En {lugarNombre}
+            </div>
+          )}
 
           <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", marginBottom: "0.55rem", fontSize: "0.8rem" }}>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "var(--color-primary-dark)", fontWeight: 600 }}>

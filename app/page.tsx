@@ -1,8 +1,9 @@
 import Link from "next/link";
 import Image from "next/image";
-import { getPlatosDestacados, getAllProvincias } from "@/lib/data";
-import { MapPin, ChevronRight, TrendingUp, Navigation } from "lucide-react";
+import { getPlatosDestacados, getAllProvincias, getEspecialidadesDestacadas } from "@/lib/data";
+import { MapPin, ChevronRight, TrendingUp, Navigation, Sparkles } from "lucide-react";
 import { FeaturedPlatos } from "@/components/home/FeaturedPlatos";
+import { PlatoCard } from "@/components/PlatoCard";
 import { ProvinciaGrid } from "@/components/ProvinciaGrid";
 import { MapWrapper } from "@/components/MapWrapper";
 
@@ -11,8 +12,11 @@ export const dynamic = "force-dynamic";
 // NOTE: This is a Server Component — NO event handlers allowed here.
 
 export default async function Home() {
-  const destacados = await getPlatosDestacados();
-  const provincias = await getAllProvincias();
+  const [destacados, especialidadesDestacadas, provincias] = await Promise.all([
+    getPlatosDestacados(),
+    getEspecialidadesDestacadas(6),
+    getAllProvincias(),
+  ]);
 
   return (
     <>
@@ -497,6 +501,69 @@ export default async function Home() {
           <FeaturedPlatos initialPlatos={destacados} />
         </div>
       </section>
+
+      {especialidadesDestacadas.length > 0 && (
+        <>
+          <hr className="divider" />
+
+          {/* ═══════════════════════════════════════════
+              ESPECIALIDADES DE LA CASA
+              ═══════════════════════════════════════════ */}
+          <section style={{ padding: "4rem 0", background: "var(--color-bg)" }}>
+            <div
+              style={{
+                maxWidth: 1280,
+                margin: "0 auto",
+                padding: "0 2rem",
+                display: "flex",
+                alignItems: "flex-end",
+                justifyContent: "space-between",
+                marginBottom: "2.25rem",
+                flexWrap: "wrap",
+                gap: "1rem",
+              }}
+            >
+              <div>
+                <span className="badge badge-forest" style={{ marginBottom: "0.7rem" }}>
+                  <Sparkles size={11} /> Creaciones de cada local
+                </span>
+                <h2
+                  style={{
+                    fontFamily: "var(--font-serif)",
+                    fontWeight: 700,
+                    fontSize: "clamp(1.5rem, 3vw, 2.25rem)",
+                    color: "var(--color-ink)",
+                    letterSpacing: "-0.01em",
+                  }}
+                >
+                  Especialidades de la Casa
+                </h2>
+                <p style={{ color: "var(--color-muted)", fontSize: "0.875rem", marginTop: "0.4rem" }}>
+                  Platos únicos creados por restaurantes cochabambinos y calificados en su propia ficha
+                </p>
+              </div>
+              <Link href="/ranking?tipo=especialidades" className="section-link">
+                Ver especialidades en ranking <ChevronRight size={13} />
+              </Link>
+            </div>
+
+            <div
+              style={{
+                maxWidth: 1280,
+                margin: "0 auto",
+                padding: "0 2rem",
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))",
+                gap: "1.25rem",
+              }}
+            >
+              {especialidadesDestacadas.map((esp) => (
+                <PlatoCard key={`home-esp-${esp.id}`} plato={esp} />
+              ))}
+            </div>
+          </section>
+        </>
+      )}
 
       <hr className="divider" />
 

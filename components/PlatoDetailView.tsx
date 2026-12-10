@@ -1,11 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Star, MapPin, ChevronLeft, Clock, Utensils, MessageSquare, Navigation } from "lucide-react";
 import Link from "next/link";
 import type { Plato, LugarConPivot, Resena } from "@/lib/types";
 import { OptimizedImage } from "./OptimizedImage";
 import { ReviewForm } from "./ReviewForm";
+import { buildGoogleMapsHref } from "@/lib/maps";
+import { trackInteraction, trackSessionView } from "@/lib/metrics-client";
 
 interface PlatoDetailViewProps {
   initialPlato: Plato;
@@ -16,6 +18,14 @@ interface PlatoDetailViewProps {
 export function PlatoDetailView({ initialPlato, lugares, resenas }: PlatoDetailViewProps) {
   const plato = initialPlato;
   const [localResenas, setLocalResenas] = useState<Resena[]>(resenas);
+
+  useEffect(() => {
+    trackSessionView(`plato_${plato.id}`, {
+      tipo: "view",
+      entidad_tipo: "plato",
+      plato_id: plato.id,
+    });
+  }, [plato.id]);
 
   return (
     <div style={{ maxWidth: 1120, margin: "0 auto", padding: "2rem 1.5rem 4rem" }}>
@@ -140,9 +150,17 @@ export function PlatoDetailView({ initialPlato, lugares, resenas }: PlatoDetailV
                     <span className="badge badge-forest">Especialidad</span>
                   )}
                   <a
-                    href={`https://www.google.com/maps/search/?api=1&query=${lugar.lat},${lugar.lng}`}
+                    href={buildGoogleMapsHref(lugar)}
                     target="_blank"
                     rel="noopener noreferrer"
+                    onClick={() =>
+                      trackInteraction({
+                        tipo: "map_click",
+                        entidad_tipo: "lugar",
+                        lugar_id: lugar.id,
+                        plato_id: plato.id,
+                      })
+                    }
                     className="btn-secondary"
                     style={{ padding: "0.45rem 1rem", fontSize: "0.8rem" }}
                   >

@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS lugares (
   sitio_web VARCHAR(255),
   lat DECIMAL(10,8) NOT NULL,
   lng DECIMAL(11,8) NOT NULL,
+  google_maps_url TEXT,
   activo BOOLEAN DEFAULT TRUE,
   aprobado BOOLEAN DEFAULT FALSE,
   contacto_propietario VARCHAR(100),
@@ -133,12 +134,145 @@ CREATE TABLE IF NOT EXISTS solicitudes (
   provincia VARCHAR(100) NOT NULL,
   lat DECIMAL(10,8) NOT NULL,
   lng DECIMAL(11,8) NOT NULL,
+  google_maps_url TEXT,
   platos_que_sirve TEXT,
   especialidades TEXT,
   status VARCHAR(20) DEFAULT 'pendiente' CHECK (status IN ('pendiente', 'aprobado', 'rechazado')),
   fecha DATE DEFAULT CURRENT_DATE,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS metricas_interaccion (
+  id BIGSERIAL PRIMARY KEY,
+  tipo VARCHAR(30) NOT NULL CHECK (tipo IN ('view', 'map_click')),
+  entidad_tipo VARCHAR(20) NOT NULL CHECK (entidad_tipo IN ('plato', 'lugar', 'especialidad')),
+  plato_id BIGINT REFERENCES platos(id) ON DELETE CASCADE,
+  lugar_id BIGINT REFERENCES lugares(id) ON DELETE CASCADE,
+  especialidad_nombre VARCHAR(255),
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_metricas_created ON metricas_interaccion(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_metricas_plato ON metricas_interaccion(plato_id);
+CREATE INDEX IF NOT EXISTS idx_metricas_lugar ON metricas_interaccion(lugar_id);
+
+ALTER TABLE public.metricas_interaccion ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.metricas_interaccion FROM anon, authenticated;
+REVOKE ALL ON SEQUENCE public.metricas_interaccion_id_seq FROM anon, authenticated;
+GRANT SELECT, INSERT ON TABLE public.metricas_interaccion TO service_role;
+GRANT USAGE ON SEQUENCE public.metricas_interaccion_id_seq TO service_role;
+
+-- Cambios de catálogo realizados como una sola transacción.
+CREATE OR REPLACE FUNCTION public.replace_lugar_platos(target_lugar BIGINT, target_platos BIGINT[])
+RETURNS VOID
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+  PERFORM 1 FROM public.lugares WHERE id = target_lugar FOR NO KEY UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Local no encontrado';
+  END IF;
+
+  INSERT INTO public.plato_lugar (lugar_id, plato_id, precio_aproximado, especialidad)
+  SELECT target_lugar, requested.id, p.precio_referencial, FALSE
+  FROM unnest(target_platos) AS requested(id)
+  LEFT JOIN public.platos p ON p.id = requested.id
+  ON CONFLICT (plato_id, lugar_id) DO NOTHING;
+
+  DELETE FROM public.plato_lugar
+  WHERE lugar_id = target_lugar AND NOT (plato_id = ANY(target_platos));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.approve_lugar_solicitud(target_solicitud BIGINT, new_lugar JSONB, target_platos BIGINT[])
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+DECLARE
+  request_status TEXT;
+  lugar_id BIGINT;
+BEGIN
+  SELECT status INTO request_status FROM public.solicitudes WHERE id = target_solicitud FOR UPDATE;
+  IF NOT FOUND OR request_status IS DISTINCT FROM 'pendiente' THEN
+    RETURN COALESCE(request_status = 'aprobado', FALSE);
+  END IF;
+
+  INSERT INTO public.lugares (
+    provincia_id, nombre, slug, direccion, telefono, lat, lng, google_maps_url,
+    activo, aprobado, contacto_propietario, nombre_propietario, email_propietario, especialidades
+  )
+  SELECT
+    x.provincia_id, x.nombre, x.slug, x.direccion, x.telefono, x.lat, x.lng, x.google_maps_url,
+    TRUE, TRUE, x.contacto_propietario, x.nombre_propietario, x.email_propietario, x.especialidades
+  FROM jsonb_populate_record(NULL::public.lugares, new_lugar) x
+  RETURNING id INTO lugar_id;
+
+  PERFORM public.replace_lugar_platos(lugar_id, target_platos);
+  UPDATE public.solicitudes SET status = 'aprobado' WHERE id = target_solicitud;
+  RETURN TRUE;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.update_lugar_specialty(
+  target_lugar BIGINT, target_specialty BIGINT, new_name TEXT, new_price NUMERIC,
+  new_image TEXT, replace_image BOOLEAN
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+DECLARE
+  items JSONB;
+  previous_name TEXT;
+BEGIN
+  SELECT especialidades INTO items FROM public.lugares WHERE id = target_lugar FOR UPDATE;
+  SELECT item->>'nombre' INTO previous_name
+  FROM jsonb_array_elements(items) AS item WHERE item->>'id' = target_specialty::TEXT;
+
+  IF previous_name IS NULL THEN
+    RETURN FALSE;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(items) AS item
+    WHERE item->>'id' <> target_specialty::TEXT AND lower(btrim(item->>'nombre')) = lower(btrim(new_name))
+  ) THEN
+    RAISE EXCEPTION 'Ya existe una especialidad con ese nombre';
+  END IF;
+
+  UPDATE public.lugares
+  SET especialidades = (
+    SELECT jsonb_agg(
+      CASE WHEN item->>'id' = target_specialty::TEXT
+        THEN item || jsonb_build_object('nombre', new_name, 'precio', new_price)
+          || CASE WHEN replace_image THEN jsonb_build_object('imagen_url', new_image) ELSE '{}'::JSONB END
+        ELSE item
+      END ORDER BY position
+    )
+    FROM jsonb_array_elements(items) WITH ORDINALITY AS entry(item, position)
+  )
+  WHERE id = target_lugar;
+
+  IF previous_name IS DISTINCT FROM new_name THEN
+    UPDATE public.resenas SET especialidad_nombre = new_name
+    WHERE lugar_id = target_lugar AND lower(btrim(especialidad_nombre)) = lower(btrim(previous_name));
+    UPDATE public.metricas_interaccion SET especialidad_nombre = new_name
+    WHERE lugar_id = target_lugar AND entidad_tipo = 'especialidad'
+      AND lower(btrim(especialidad_nombre)) = lower(btrim(previous_name));
+  END IF;
+
+  RETURN TRUE;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.replace_lugar_platos(BIGINT, BIGINT[]) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.approve_lugar_solicitud(BIGINT, JSONB, BIGINT[]) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.update_lugar_specialty(BIGINT, BIGINT, TEXT, NUMERIC, TEXT, BOOLEAN) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.replace_lugar_platos(BIGINT, BIGINT[]) TO service_role;
+GRANT EXECUTE ON FUNCTION public.approve_lugar_solicitud(BIGINT, JSONB, BIGINT[]) TO service_role;
+GRANT EXECUTE ON FUNCTION public.update_lugar_specialty(BIGINT, BIGINT, TEXT, NUMERIC, TEXT, BOOLEAN) TO service_role;
 
 -- 2. SEED DATA
 INSERT INTO app_settings (key, value) VALUES
@@ -226,12 +360,44 @@ INSERT INTO plato_lugar (plato_id, lugar_id, precio_aproximado, especialidad) VA
   ((SELECT id FROM platos WHERE slug='rosquetes-punata'), (SELECT id FROM lugares WHERE slug='rosqueteria-punatena'), 5, true),
   ((SELECT id FROM platos WHERE slug='cuñape'), (SELECT id FROM lugares WHERE slug='rosqueteria-punatena'), 3, true);
 
--- Reseñas de seed
-INSERT INTO resenas (user_id, plato_id, rating, titulo, comentario, is_approved) VALUES
-  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM platos WHERE slug='silpancho'), 5, '¡El mejor silpancho!', 'La carne perfectamente apanada y el huevo en su punto. Cochabamba es otro nivel.', true),
-  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM platos WHERE slug='pique-macho'), 4, 'Picante como debe ser', 'Abundante y con bastante locoto. Para compartir entre 3 personas fácil.', true),
-  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM platos WHERE slug='pichon-cliza'), 5, 'Hay que ir a Cliza', 'No es lo mismo comer pichón en otro lado, en Cliza es especial.', true),
-  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM platos WHERE slug='chorizo-tarateno'), 5, 'Patrimonio', 'Los chorizos de Tarata son incomparables. Se nota la receta centenaria.', true);
+-- Reseñas de seed (con fechas recientes para tendencia real + especialidades de la casa)
+INSERT INTO resenas (user_id, plato_id, rating, titulo, comentario, fecha_visita, is_approved, reviewed, created_at) VALUES
+  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM platos WHERE slug='silpancho'), 5, '¡El mejor silpancho!', 'La carne perfectamente apanada y el huevo en su punto. Cochabamba es otro nivel.', CURRENT_DATE - 2, true, true, NOW() - INTERVAL '2 days'),
+  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM platos WHERE slug='pique-macho'), 4, 'Picante como debe ser', 'Abundante y con bastante locoto. Para compartir entre 3 personas fácil.', CURRENT_DATE - 5, true, true, NOW() - INTERVAL '5 days'),
+  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM platos WHERE slug='pichon-cliza'), 5, 'Hay que ir a Cliza', 'No es lo mismo comer pichón en otro lado, en Cliza es especial.', CURRENT_DATE - 3, true, true, NOW() - INTERVAL '3 days'),
+  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM platos WHERE slug='chorizo-tarateno'), 5, 'Patrimonio', 'Los chorizos de Tarata son incomparables. Se nota la receta centenaria.', CURRENT_DATE - 7, true, true, NOW() - INTERVAL '7 days'),
+  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM platos WHERE slug='fricase'), 5, 'Levantamuertos auténtico', 'Caldo espeso con ají amarillo y buen chuño, ideal en Quillacollo.', CURRENT_DATE - 1, true, true, NOW() - INTERVAL '1 day'),
+  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM platos WHERE slug='trucha-chapare'), 5, 'Fresca del río', 'Crocante por fuera y jugosa por dentro con yuca recién cocida.', CURRENT_DATE - 4, true, true, NOW() - INTERVAL '4 days');
+
+-- Especialidades de la casa iniciales en locales verificados
+UPDATE lugares
+SET especialidades = '[{"id": 50001, "nombre": "Fricasé Especial de la Casa", "precio": 35, "imagen_url": "/images/fricase.png", "total_resenas": 0, "promedio_rating": null}]'::JSONB
+WHERE slug = 'comedor-dona-juana' AND (especialidades IS NULL OR especialidades = '[]'::JSONB);
+
+UPDATE lugares
+SET especialidades = '[{"id": 50002, "nombre": "Tambaquí a la Leña", "precio": 52, "imagen_url": "/images/tambaqui-frito.png", "total_resenas": 0, "promedio_rating": null}]'::JSONB
+WHERE slug = 'restaurante-el-tropico' AND (especialidades IS NULL OR especialidades = '[]'::JSONB);
+
+UPDATE lugares
+SET especialidades = '[{"id": 50003, "nombre": "Silpancho Doble del Palacio", "precio": 34, "imagen_url": "/images/silpancho.png", "total_resenas": 0, "promedio_rating": null}]'::JSONB
+WHERE slug = 'el-paladar-cochabambino' AND (especialidades IS NULL OR especialidades = '[]'::JSONB);
+
+-- Reseñas de ejemplo para especialidades de la casa
+INSERT INTO resenas (user_id, lugar_id, especialidad_nombre, rating, titulo, comentario, fecha_visita, is_approved, reviewed, created_at) VALUES
+  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM lugares WHERE slug='comedor-dona-juana'), 'Fricasé Especial de la Casa', 5, 'Porción generosa de carretera', 'El toque especial del ají y la carne suave lo hacen imperdible camino a Oruro.', CURRENT_DATE - 1, true, true, NOW() - INTERVAL '1 day'),
+  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM lugares WHERE slug='restaurante-el-tropico'), 'Tambaquí a la Leña', 5, 'Ahumado espectacular', 'Cocido lento a la leña con limón y yuca, vale totalmente la parada en Villa Tunari.', CURRENT_DATE - 2, true, true, NOW() - INTERVAL '2 days'),
+  ((SELECT id FROM users WHERE email='demo@gastrococha.bo'), (SELECT id FROM lugares WHERE slug='el-paladar-cochabambino'), 'Silpancho Doble del Palacio', 4, 'Enorme y crocante', 'Doble carne apanada bien sazonada, alcanza fácil para dos personas.', CURRENT_DATE - 4, true, true, NOW() - INTERVAL '4 days');
+
+-- Métricas iniciales realistas de vistas y clics en mapa para En Tendencia
+INSERT INTO metricas_interaccion (tipo, entidad_tipo, plato_id, lugar_id, especialidad_nombre, created_at) VALUES
+  ('view', 'plato', (SELECT id FROM platos WHERE slug='silpancho'), NULL, NULL, NOW() - INTERVAL '1 day'),
+  ('view', 'plato', (SELECT id FROM platos WHERE slug='silpancho'), NULL, NULL, NOW() - INTERVAL '2 days'),
+  ('view', 'plato', (SELECT id FROM platos WHERE slug='pique-macho'), NULL, NULL, NOW() - INTERVAL '1 day'),
+  ('view', 'plato', (SELECT id FROM platos WHERE slug='fricase'), NULL, NULL, NOW() - INTERVAL '6 hours'),
+  ('map_click', 'lugar', NULL, (SELECT id FROM lugares WHERE slug='el-paladar-cochabambino'), NULL, NOW() - INTERVAL '1 day'),
+  ('map_click', 'lugar', NULL, (SELECT id FROM lugares WHERE slug='comedor-dona-juana'), NULL, NOW() - INTERVAL '12 hours'),
+  ('view', 'especialidad', NULL, (SELECT id FROM lugares WHERE slug='comedor-dona-juana'), 'Fricasé Especial de la Casa', NOW() - INTERVAL '8 hours'),
+  ('view', 'especialidad', NULL, (SELECT id FROM lugares WHERE slug='restaurante-el-tropico'), 'Tambaquí a la Leña', NOW() - INTERVAL '18 hours');
 
 -- Solicitudes de ejemplo
 INSERT INTO solicitudes (nombre, direccion, telefono, nombre_propietario, email_propietario, provincia, lat, lng, platos_que_sirve, especialidades, status) VALUES

@@ -1,27 +1,45 @@
 "use client";
 
 import { useState } from "react";
-import { Star, Send, AlertTriangle, CheckCircle2 } from "lucide-react";
+import { Star, Send, AlertTriangle, CheckCircle2, Sparkles } from "lucide-react";
 import { useRouter } from "next/navigation";
-import type { Resena } from "@/lib/types";
+import type { Resena, Especialidad } from "@/lib/types";
 import { checkOffensiveContent, OFFENSIVE_REVIEW_WARNING } from "@/lib/moderation";
 
 interface ReviewFormProps {
   platoSlug?: string;
   lugarSlug?: string;
   targetLabel: string;
+  especialidades?: Especialidad[];
+  selectedEspecialidad?: string;
+  onEspecialidadChange?: (name: string) => void;
   onReviewAdded: (resena: Resena) => void;
 }
 
-export function ReviewForm({ platoSlug, lugarSlug, targetLabel, onReviewAdded }: ReviewFormProps) {
+export function ReviewForm({
+  platoSlug,
+  lugarSlug,
+  targetLabel,
+  especialidades,
+  selectedEspecialidad,
+  onEspecialidadChange,
+  onReviewAdded,
+}: ReviewFormProps) {
   const router = useRouter();
   const [rating, setRating] = useState(5);
   const [authorName, setAuthorName] = useState("");
   const [titulo, setTitulo] = useState("");
   const [comentario, setComentario] = useState("");
+  const [internalSpec, setInternalSpec] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
+
+  const activeSpec = selectedEspecialidad !== undefined ? selectedEspecialidad : internalSpec;
+  const setActiveSpec = (next: string) => {
+    if (onEspecialidadChange) onEspecialidadChange(next);
+    else setInternalSpec(next);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -48,6 +66,7 @@ export function ReviewForm({ platoSlug, lugarSlug, targetLabel, onReviewAdded }:
         body: JSON.stringify({
           plato_slug: platoSlug,
           lugar_slug: lugarSlug,
+          especialidad_nombre: lugarSlug && activeSpec ? activeSpec : null,
           rating,
           author_name: authorName.trim(),
           titulo: titulo.trim(),
@@ -91,12 +110,38 @@ export function ReviewForm({ platoSlug, lugarSlug, targetLabel, onReviewAdded }:
     >
       <div>
         <h3 style={{ fontFamily: "var(--font-serif)", fontWeight: 700, fontSize: "1.12rem", color: "var(--color-ink)" }}>
-          Deja tu opinión sobre {targetLabel}
+          Deja tu opinión sobre {activeSpec ? `${activeSpec} (${targetLabel})` : targetLabel}
         </h3>
         <p style={{ color: "var(--color-muted)", fontSize: "0.84rem", marginTop: 3 }}>
           Se permiten críticas constructivas y opiniones honestas sin insultos ni lenguaje ofensivo.
         </p>
       </div>
+
+      {lugarSlug && especialidades && especialidades.length > 0 && (
+        <div>
+          <label
+            htmlFor={`rev-spec-${lugarSlug}`}
+            style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.82rem", fontWeight: 600, marginBottom: "0.35rem", color: "var(--color-ink-soft)" }}
+          >
+            <Sparkles size={14} color="var(--color-amber)" />
+            ¿Qué quieres calificar?
+          </label>
+          <select
+            id={`rev-spec-${lugarSlug}`}
+            value={activeSpec}
+            onChange={(e) => setActiveSpec(e.target.value)}
+            className="input-editorial"
+            style={{ cursor: "pointer" }}
+          >
+            <option value="">El local en general ({targetLabel})</option>
+            {especialidades.map((esp) => (
+              <option key={esp.id} value={esp.nombre}>
+                Especialidad: {esp.nombre} ({esp.precio} Bs)
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {/* Star rating */}
       <div>

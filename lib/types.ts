@@ -55,6 +55,7 @@ export interface Lugar {
   sitio_web: string | null;
   lat: number;
   lng: number;
+  google_maps_url?: string | null;
   activo: boolean;
   aprobado: boolean;
   contacto_propietario: string | null;
@@ -144,6 +145,7 @@ export interface PropuestaLugar {
   sitio_web?: string;
   lat: number;
   lng: number;
+  google_maps_url?: string | null;
   nombre_propietario: string;
   email_propietario?: string;
   descripcion?: string;

@@ -9,6 +9,7 @@ import {
   sanitizePhone,
   isValidUrl,
   isValidImageRef,
+  sanitizeOptionalUrl,
   isValidName,
   sanitizeName,
   isValidPassword,
@@ -48,6 +49,9 @@ describe("lib/validation", () => {
     expect(isValidImageRef("/images/silpancho.png")).toBe(true);
     expect(isValidImageRef("https://example.supabase.co/storage/v1/object/public/gastro-images/a.jpg")).toBe(true);
     expect(isValidImageRef("data:text/html,hola")).toBe(false);
+    expect(sanitizeOptionalUrl(" https://maps.app.goo.gl/xyz ")).toBe("https://maps.app.goo.gl/xyz");
+    expect(sanitizeOptionalUrl("javascript:alert(1)")).toBeNull();
+    expect(sanitizeOptionalUrl("")).toBeNull();
   });
 
   it("valida nombres, contraseñas, números y coordenadas", () => {

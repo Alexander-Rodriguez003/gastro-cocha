@@ -1,7 +1,8 @@
 "use client";
 import { useState, useEffect } from "react";
 import Link from "next/link";
-import { ChevronLeft, Check, X, MapPin, Phone } from "lucide-react";
+import { ChevronLeft, Check, X, MapPin, Phone, Sparkles } from "lucide-react";
+import { buildGoogleMapsHref } from "@/lib/maps";
 
 interface Solicitud {
   id: number;
@@ -13,7 +14,9 @@ interface Solicitud {
   provincia: string;
   lat: number;
   lng: number;
+  google_maps_url?: string | null;
   platos_que_sirve: string;
+  especialidades?: string | null;
   fecha: string;
   status: "pendiente" | "aprobado" | "rechazado";
 }
@@ -92,16 +95,21 @@ export default function AdminSolicitudesPage() {
                     <span><MapPin size={13} style={{ display: "inline", verticalAlign: "middle" }} /> {sol.direccion} — {sol.provincia}</span>
                     <span><Phone size={13} style={{ display: "inline", verticalAlign: "middle" }} /> {sol.telefono} ({sol.nombre_propietario})</span>
                     {sol.email_propietario && <span>✉️ {sol.email_propietario}</span>}
-                    <span>🍽️ {sol.platos_que_sirve}</span>
+                    <span>🍽️ {sol.platos_que_sirve || "Sin platos típicos marcados"}</span>
+                    {sol.especialidades && (
+                      <span style={{ color: "var(--color-primary-dark)", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <Sparkles size={13} /> Especialidades de la casa: {sol.especialidades}
+                      </span>
+                    )}
                     <span>📅 Enviado: {sol.fecha}</span>
                   </div>
                   <a
-                    href={`https://www.google.com/maps?q=${sol.lat},${sol.lng}`}
+                    href={buildGoogleMapsHref(sol)}
                     target="_blank"
                     rel="noopener noreferrer"
                     style={{ fontSize: "0.8rem", color: "var(--color-primary)", marginTop: 6, display: "inline-block" }}
                   >
-                    📍 Ver en Google Maps →
+                    📍 {sol.google_maps_url ? "Abrir enlace Google Maps →" : "Ver coordenadas en Google Maps →"}
                   </a>
                 </div>
                 <div style={{ display: "flex", gap: "0.5rem" }}>

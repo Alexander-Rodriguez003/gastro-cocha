@@ -5,6 +5,17 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { Star, MapPin, Compass, AlertCircle, Sparkles, Navigation, ChevronRight } from "lucide-react";
 import { PlatoCard } from "./PlatoCard";
+import { buildGoogleMapsHref } from "@/lib/maps";
+import { trackInteraction } from "@/lib/metrics-client";
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 // Fix for default Leaflet icon paths in Next.js
 // @ts-ignore
@@ -158,11 +169,16 @@ export function InteractiveMap() {
           }
           const activeMarker = L.marker([lat, lng], { icon: pulseIcon }).addTo(mapRef.current);
           focusMarkerRef.current = activeMarker;
+          const focusHref = buildGoogleMapsHref({
+            lat,
+            lng,
+            google_maps_url: typeof data.google_maps_url === "string" ? data.google_maps_url : null,
+          });
           activeMarker.bindPopup(`
             <div style="font-family: var(--font-body); padding: 4px; color: var(--color-ink); min-width: 160px;">
-              <strong style="color: var(--color-primary); font-size: 13px; display: flex; align-items: center; gap: 4px;">${label}</strong>
+              <strong style="color: var(--color-primary); font-size: 13px; display: flex; align-items: center; gap: 4px;">${escapeHtml(label)}</strong>
               <p style="margin: 6px 0 0; font-size: 11px; color: var(--color-muted);">Enfocado por Asistente GastroCocha</p>
-              <a href="https://www.google.com/maps/search/?api=1&query=${lat},${lng}" target="_blank" rel="noopener noreferrer" style="margin-top: 8px; display: block; text-align: center; font-size: 10px; font-weight: 700; color: white; background: var(--color-ink); padding: 6px 10px; border-radius: 20px; text-decoration: none; transition: background 0.2s;">Ver en Google Maps</a>
+              <a href="${escapeHtml(focusHref)}" target="_blank" rel="noopener noreferrer" style="margin-top: 8px; display: block; text-align: center; font-size: 10px; font-weight: 700; color: white; background: var(--color-ink); padding: 6px 10px; border-radius: 20px; text-decoration: none; transition: background 0.2s;">Ver en Google Maps</a>
             </div>
           `).openPopup();
         }
@@ -227,17 +243,34 @@ export function InteractiveMap() {
           popupAnchor: [0, -28]
         });
 
+        const mapsHref = buildGoogleMapsHref({
+          lat: Number(place.lat),
+          lng: Number(place.lng),
+          google_maps_url: place.google_maps_url ?? null,
+        });
         const marker = L.marker([Number(place.lat), Number(place.lng)], { icon: customIcon });
         marker.bindPopup(`
           <div style="font-family: var(--font-body); padding: 4px; min-width: 180px;">
-            <strong style="color: var(--color-ink); font-size: 14px; font-family: var(--font-serif);">${place.nombre}</strong>
-            <p style="margin: 4px 0 8px; font-size: 11px; color: var(--color-muted); line-height: 1.4;">${place.direccion || ""}</p>
+            <strong style="color: var(--color-ink); font-size: 14px; font-family: var(--font-serif);">${escapeHtml(place.nombre)}</strong>
+            <p style="margin: 4px 0 8px; font-size: 11px; color: var(--color-muted); line-height: 1.4;">${escapeHtml(place.direccion || "")}</p>
             <div style="display: flex; gap: 6px; margin-top: 8px;">
-              <a href="/negocio/${place.slug}" style="display: inline-flex; align-items: center; font-size: 10px; font-weight: 700; color: white; background: var(--color-forest); padding: 5px 10px; border-radius: 20px; text-decoration: none; transition: opacity 0.2s;">Ver local</a>
-              <a href="https://www.google.com/maps/search/?api=1&query=${place.lat},${place.lng}" target="_blank" rel="noopener noreferrer" style="display: inline-flex; align-items: center; font-size: 10px; font-weight: 600; color: var(--color-ink); background: var(--color-cream); border: 1px solid var(--color-border); padding: 4px 10px; border-radius: 20px; text-decoration: none; transition: background 0.2s;">Navegar</a>
+              <a href="/negocio/${escapeHtml(place.slug)}" style="display: inline-flex; align-items: center; font-size: 10px; font-weight: 700; color: white; background: var(--color-forest); padding: 5px 10px; border-radius: 20px; text-decoration: none; transition: opacity 0.2s;">Ver local</a>
+              <a href="${escapeHtml(mapsHref)}" target="_blank" rel="noopener noreferrer" class="gastro-map-nav-link" style="display: inline-flex; align-items: center; font-size: 10px; font-weight: 600; color: var(--color-ink); background: var(--color-cream); border: 1px solid var(--color-border); padding: 4px 10px; border-radius: 20px; text-decoration: none; transition: background 0.2s;">Navegar</a>
             </div>
           </div>
         `);
+        marker.on("popupopen", (evt) => {
+          const navEl = evt.popup.getElement()?.querySelector(".gastro-map-nav-link");
+          if (navEl) {
+            navEl.addEventListener(
+              "click",
+              () => {
+                trackInteraction({ tipo: "map_click", entidad_tipo: "lugar", lugar_id: place.id });
+              },
+              { once: true }
+            );
+          }
+        });
         markersGroupRef.current?.addLayer(marker);
       });
     } catch {
@@ -396,11 +429,17 @@ export function InteractiveMap() {
         const listHtml = nearest
           .slice(0, 3)
           .map(
-            (c: any) =>
-              `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid #EAE7E0;">
-                <a href="/negocio/${c.slug}" style="color:#1A1714;font-weight:600;text-decoration:none;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${c.nombre} <span style="color:#665E57;font-weight:400;">(${c.km.toFixed(1)} km)</span></a>
-                <a href="https://www.google.com/maps/search/?api=1&query=${c.lat},${c.lng}" target="_blank" rel="noopener noreferrer" style="color:#FFFFFF;background:#1A1714;font-weight:600;text-decoration:none;font-size:10px;padding:2px 8px;border-radius:999px;white-space:nowrap;flex-shrink:0;">Ir</a>
-              </div>`
+            (c: any) => {
+              const href = buildGoogleMapsHref({
+                lat: Number(c.lat),
+                lng: Number(c.lng),
+                google_maps_url: c.google_maps_url ?? null,
+              });
+              return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid #EAE7E0;">
+                <a href="/negocio/${escapeHtml(c.slug)}" style="color:#1A1714;font-weight:600;text-decoration:none;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">${escapeHtml(c.nombre)} <span style="color:#665E57;font-weight:400;">(${c.km.toFixed(1)} km)</span></a>
+                <a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" style="color:#FFFFFF;background:#1A1714;font-weight:600;text-decoration:none;font-size:10px;padding:2px 8px;border-radius:999px;white-space:nowrap;flex-shrink:0;">Ir</a>
+              </div>`;
+            }
           )
           .join("");
 
@@ -713,9 +752,14 @@ export function InteractiveMap() {
                     </span>
                   </div>
                   <a
-                    href={`https://www.google.com/maps/search/?api=1&query=${c.lat},${c.lng}`}
+                    href={buildGoogleMapsHref({
+                      lat: Number(c.lat),
+                      lng: Number(c.lng),
+                      google_maps_url: c.google_maps_url ?? null,
+                    })}
                     target="_blank"
                     rel="noopener noreferrer"
+                    onClick={() => trackInteraction({ tipo: "map_click", entidad_tipo: "lugar", lugar_id: c.id })}
                     className="btn-primary"
                     style={{ padding: "0.35rem 0.8rem", fontSize: "0.75rem", flexShrink: 0 }}
                   >
